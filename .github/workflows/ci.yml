@@ -1,0 +1,49 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  quality-gate:
+    name: Quality gate (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v4
+
+      - name: Install Python (from .python-version)
+        run: uv python install
+
+      - name: Install dependencies
+        run: uv sync --frozen
+
+      # Full gate: ruff format/lint, pyright, radon (A/B), unref, locale parity, pytest.
+      - name: Quality gate
+        run: uv run python scripts/quality_gate.py
+
+      - name: CLI smoke check
+        run: |
+          uv run wizard.py --help
+          uv run wizard.py --lang pl --help
+          uv run wizard.py audit --help
+          uv run wizard.py rollback --help

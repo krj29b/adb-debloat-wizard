@@ -1,45 +1,196 @@
 # adb-debloat-wizard
 
-Interactive Android ADB privacy/bloatware audit and debloat wizard with Pydantic anti-hallucination validation and rollback support.
+Interactive Android ADB privacy/bloatware audit and debloat wizard powered by pluggable AI CLI agents, strict Pydantic anti-hallucination validation, multi-profile (Main + Shelter/Work) inspection, and one-command rollback.
+
+## Features
+
+- **Read-only ADB state dump**: Collects installed, enabled, disabled, third-party, and uninstalled packages per Android user profile (`u0`, `u10`, etc.) along with active background services (`running_services.txt`).
+- **Pluggable AI CLI agents**: Works with `codex`, `claude`, `agy`, `opencode`, or any custom local CLI configured in `config.yml`.
+- **Anti-hallucination validation**: Every `(profile, package)` returned by the AI is verified against the actual dump files (`packages_*.txt` and `running_services.txt`). `safe_to_disable` entries are schema-locked to `risk: "low"`, and validation errors trigger automatic retries with error feedback.
+- **Safety-first interactive selection**: Displays categorized findings (`safe_to_disable`, `move_to_shelter`, `manual_review`) in terminal tables. Only `safe_to_disable` packages are offered for disabling, and packages matching critical tokens (e.g., `systemui`, `webview`, `launcher`, `telephony`, `permissioncontroller`, `keychain`, `biometrics`, `com.google.android.gms`, `com.google.android.gsf`, `com.android.settings`) are unchecked by default with an explicit warning.
+- **Automatic rollback snapshots**: Every disable run saves a timestamped `rollback_<YYYYMMDD_HHMMSS>.json` file so you can re-enable packages in one command.
+- **Localized UI & reports**: Built-in translations for English (`en`), Polish (`pl`), German (`de`), French (`fr`), and Italian (`it`).
+
+---
 
 ## Requirements
 
-- Python 3.12+ and [`uv`](https://docs.astral.sh/uv/)
-- Android Platform-Tools (`adb` in `PATH`) — only required when dumping from or modifying a device
-- One configured CLI agent in `config.yml` (`agy`, `claude`, `codex`, or custom)
+- **Python 3.12+** and [`uv`](https://docs.astral.sh/uv/) (dependencies are declared inline via PEP 723 in `wizard.py`: `pydantic`, `pyyaml`, `rich`, `questionary` — `uv` installs them automatically on first run).
+- **Android Platform-Tools (`adb` in `PATH`)** — required only when dumping from a live device, disabling packages, or running `rollback`. Offline dry-runs with `--skip-dump` and `--dry-run` work without `adb`.
+  - On Windows: `winget install --id Google.PlatformTools -e`
+- **Android device setup** (for live runs): Enable **USB Debugging** in Developer Options, connect via USB in **File Transfer** mode, and accept the RSA debugging prompt on the phone.
+- **At least one AI CLI agent** installed and authenticated (matching an entry in `config.yml`).
 
-## Usage
+---
 
-### Run a full audit (ADB dump -> AI analysis -> interactive disable)
+## Quick Start
+
+### 1. Run a full audit (ADB dump → AI analysis → interactive disable)
 
 ```bash
 uv run wizard.py audit
 ```
 
-### Analyze an existing dump offline (dry-run)
+### 2. Analyze an existing dump offline (dry-run)
+
+Useful for testing prompts, agents, or reviewing findings without touching a phone or requiring `adb`:
 
 ```bash
 uv run wizard.py audit --skip-dump ./android_audit --dry-run
 ```
 
-### Override the configured agent or language
+### 3. Override the configured agent or language
 
 ```bash
 uv run wizard.py audit --agent claude --lang pl
 ```
 
-### Roll back disabled packages
+### 4. Roll back disabled packages
 
 ```bash
-# Restore from the most recent rollback_*.json
+# Restore packages from the most recent rollback_*.json found in the workspace
 uv run wizard.py rollback
 
-# Preview commands without executing
+# Restore from a specific rollback file
+uv run wizard.py rollback audits/audit_20261213_080000/rollback_20261213_080512.json
+
+# Preview `adb shell pm enable` commands without executing them
 uv run wizard.py rollback --dry-run
 ```
 
-## Configuration & Localization
+---
 
-- `config.yml` — sets default `language` (`en`, `pl`, ...), selects `active_agent`, and defines CLI invocation, input/output modes, and timeouts.
-- `locales/` — YAML translation files (`en.yml`, `pl.yml`). Add a new language by copying `locales/en.yml` to `locales/<code>.yml` and running with `--lang <code>` (or setting `language: <code>` in `config.yml`). Missing keys automatically fall back to English.
-- `prompt.md` — base audit instructions combined with the JSON schema, output language constraint, and dump files at runtime.
+## CLI Reference
+
+### Global Options
+
+```bash
+uv run wizard.py [--lang LANG] {audit,rollback} ...
+```
+
+| Option | Description |
+| :--- | :--- |
+| `--lang LANG` | UI and report language code (e.g., `en`, `pl`, `de`, `fr`, `it`). Overrides `language` in `config.yml`. |
+
+### `audit` Subcommand
+
+```bash
+uv run wizard.py audit [OPTIONS]
+```
+
+| Option | Default | Description |
+| :--- | :--- | :--- |
+| `--lang LANG` | From `config.yml` (`en`) | Override UI and report language. |
+| `--config PATH` | `config.yml` | Path to agent & language configuration file. |
+| `--prompt PATH` | `prompt.md` | Path to base audit instructions file. |
+| `--agent NAME` | `active_agent` in `config.yml` | Override which configured agent to run. |
+| `--skip-dump DIR` | `None` | Skip ADB dump and read existing dump files from `DIR`. |
+| `--retries N` | `1` | Number of retry attempts if Pydantic/dump validation fails. |
+| `--dry-run` | `False` | Print `adb shell pm disable-user` commands instead of executing them. |
+
+### `rollback` Subcommand
+
+```bash
+uv run wizard.py rollback [OPTIONS] [FILE]
+```
+
+| Argument / Option | Default | Description |
+| :--- | :--- | :--- |
+| `FILE` | Latest `rollback_*.json` | Optional path to a specific rollback JSON file. |
+| `--lang LANG` | From `config.yml` (`en`) | Override UI language. |
+| `--dry-run` | `False` | Print `adb shell pm enable` commands without executing them. |
+
+---
+
+## How the 6-Step Workflow Works
+
+1. **Step 1 — Connect Device**: Waits for an authorized ADB device. If multiple devices are connected, prompts you to pick one.
+2. **Step 2 — Read-Only ADB Dump**: Creates `audits/audit_<YYYYMMDD_HHMMSS>/` and dumps:
+   - `users_ids.txt` (via `pm list users`)
+   - `packages_u<id>_enabled.txt`, `packages_u<id>_3rdparty.txt`, `packages_u<id>_disabled.txt`, `packages_u<id>_all_uninstalled.txt` for each profile
+   - `running_services.txt` (via `dumpsys activity services`)
+   Once this step finishes, you can safely disconnect your phone during AI analysis.
+3. **Step 3 — AI Analysis**: Combines `prompt.md`, all dump files (wrapped in `<file name="...">` tags), the `AuditReport` JSON Schema, and the output-language instruction. Runs the selected agent inside an isolated temporary directory.
+4. **Step 4 — Pydantic Validation & Artifacts**: Parses the JSON output (unwrapping `stdout_envelope_key` if configured) and validates every `(profile, package)` against the dump. Saves `audit_result.json` and `audit_result.md` inside the audit directory.
+5. **Step 5 — Interactive Review**: Displays three tables (`safe_to_disable`, `move_to_shelter`, `manual_review`) and opens a checkbox selector for `safe_to_disable`. Potentially critical package names are automatically unchecked and marked with a warning.
+6. **Step 6 — Disable & Rollback Snapshot**: Asks for final confirmation, runs `adb shell pm disable-user --user <uid> <package>` for each selected item, writes `rollback_<YYYYMMDD_HHMMSS>.json` in the audit directory, and optionally offers to reboot the device.
+
+---
+
+## Configuration (`config.yml`)
+
+`config.yml` defines the default `language`, `active_agent`, and each agent's invocation settings:
+
+```yaml
+language: en
+active_agent: codex
+
+agents:
+  codex:
+    command: ["codex", "exec", "--sandbox", "read-only", "--skip-git-repo-check", "--ephemeral", "-o", "{output_file}", "-"]
+    input_mode: stdin
+    output_mode: file
+    timeout_seconds: 300
+```
+
+### Agent Configuration Fields
+
+| Field | Values / Default | Description |
+| :--- | :--- | :--- |
+| `command` | `list[str]` (required) | Executable and arguments. Supports placeholders: `{prompt_file}`, `{output_file}`, `{schema_file}`, `{prompt}`. |
+| `input_mode` | `"stdin"` \| `"file"` \| `"arg"` (default: `"stdin"`) | How the prompt is passed to the agent. Prefer `stdin` or `file` over `arg` to avoid hitting Windows' ~32 KB command-line length limit on large dumps. |
+| `output_mode` | `"stdout"` \| `"file"` (default: `"stdout"`) | Whether the agent writes its response to stdout or to `{output_file}`. |
+| `stdout_envelope_key` | `str \| null` (default: `null`) | JSON key to unwrap when an agent wraps its output in a JSON envelope (e.g., `result` for `claude`, `response` for `agy`). |
+| `timeout_seconds` | `10`–`3600` (default: `300`) | Subprocess timeout in seconds. |
+| `env` | `dict[str, str]` (default: `{}`) | Extra environment variables passed to the agent process (e.g., `NO_COLOR: "1"`). |
+
+Preconfigured entries in `config.yml` include `claude`, `codex`, `agy`, `opencode`, and a `custom_local` template.
+
+---
+
+## Localization (`locales/`)
+
+Catalogs are stored in `locales/*.yml`:
+
+- `en.yml` (English — canonical fallback)
+- `pl.yml` (Polish)
+- `de.yml` (German)
+- `fr.yml` (French)
+- `it.yml` (Italian)
+
+To add a new language:
+1. Copy `locales/en.yml` to `locales/<code>.yml` and translate the values (preserving `{placeholder}` tokens).
+2. Run with `--lang <code>` or set `language: <code>` in `config.yml`. Any missing keys automatically fall back to `en.yml`.
+
+---
+
+## Prompt Customization (`prompt.md`)
+
+`prompt.md` contains the base audit rules and tasks (leftover data from uninstalled apps, cross-profile duplicates between `u0` and Shelter `u10`, OEM/carrier bloatware & telemetry, and unjustified background services). At runtime, `wizard.py` appends the dump files, the strict JSON Schema, and the target report language instruction.
+
+---
+
+## Output Files & Privacy
+
+- `audits/audit_<timestamp>/` — contains the raw ADB dump files, `audit_result.json`, `audit_result.md`, and any `rollback_<timestamp>.json` created during that session.
+- **Privacy note**: `audits/`, `android_audit/`, `audit_result.*`, and `rollback_*.json` contain your device serial number and personal installed app list. They are listed in `.gitignore` and should never be committed to version control.
+
+---
+
+## Development & Quality Gate
+
+Run the full local quality gate (matching `.github/workflows/ci.yml`):
+
+```bash
+uv sync
+uv run python scripts/quality_gate.py
+```
+
+`scripts/quality_gate.py` runs the following checks concurrently before executing the offline test suite:
+
+- **Ruff Format & Lint** (`ruff format --check`, `ruff check` with McCabe complexity `<= 10`)
+- **Pyright Type Check** (`pyright` in `standard` mode)
+- **Radon Cyclomatic Complexity** (`radon cc` — Grade A/B only)
+- **Unref Dead Code Check** (`unref`)
+- **Locale Parity & Repo Hygiene** — verifies 100% key parity across `locales/*.yml`, checks all `t(...)` keys in `wizard.py` exist in `locales/en.yml`, and ensures no sensitive audit/rollback files are tracked in Git
+- **Pytest Offline Suite** (`pytest --cov=wizard` with branch coverage)

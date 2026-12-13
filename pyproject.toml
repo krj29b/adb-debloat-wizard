@@ -14,3 +14,65 @@ dependencies = [
     "questionary>=2.0",
 ]
 keywords = ["android", "adb", "debloat", "privacy", "audit", "ai-agent", "shelter"]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3.0",
+    "pytest-cov>=5.0.0",
+    "ruff>=0.7.0",
+    "pyright>=1.1.390",
+    "radon>=6.0.1",
+    "unref>=0.5.1",
+]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+src = [".", "tests", "scripts"]
+exclude = ["audits", "android_audit", ".venv"]
+
+[tool.ruff.lint]
+select = [
+    "E",     # pycodestyle errors
+    "W",     # pycodestyle warnings
+    "F",     # pyflakes
+    "I",     # isort
+    "B",     # flake8-bugbear
+    "C4",    # flake8-comprehensions
+    "UP",    # pyupgrade
+    "ANN",   # flake8-annotations
+    "SIM",   # flake8-simplify
+    "PTH",   # flake8-use-pathlib
+    "RUF",   # Ruff-specific rules
+    "C90",   # McCabe cyclomatic complexity
+    "PLW1510", # subprocess.run without explicit check
+]
+ignore = [
+    "E501",  # handled by ruff format / line-length
+]
+
+[tool.ruff.lint.mccabe]
+max-complexity = 10
+
+[tool.ruff.lint.isort]
+combine-as-imports = true
+
+[tool.pyright]
+pythonVersion = "3.12"
+include = ["wizard.py", "scripts", "tests"]
+exclude = [".venv", "audits", "android_audit"]
+typeCheckingMode = "standard"
+
+[tool.pytest.ini_options]
+minversion = "8.0"
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = ["-ra", "--strict-markers", "--strict-config", "--tb=short"]
+
+[tool.coverage.run]
+source = ["wizard"]
+branch = true
+
+[tool.coverage.report]
+show_missing = true
+fail_under = 50

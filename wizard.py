@@ -19,7 +19,8 @@ import subprocess
 import sys
 import tempfile
 import time
-from datetime import datetime, timezone
+from collections.abc import Sequence
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal
 
@@ -78,32 +79,32 @@ def t(key: str, **kwargs: object) -> str:
     return TR.t(key, **kwargs)
 
 
-def detect_initial_language(argv: list[str]) -> str:
-    lang_arg: str | None = None
-    config_path = Path("config.yml")
-
+def _extract_cli_flag(argv: list[str], flag: str) -> str | None:
     for idx, arg in enumerate(argv):
-        if arg == "--lang" and idx + 1 < len(argv):
-            lang_arg = argv[idx + 1]
-        elif arg.startswith("--lang="):
-            lang_arg = arg.split("=", 1)[1]
-        elif arg == "--config" and idx + 1 < len(argv):
-            config_path = Path(argv[idx + 1])
-        elif arg.startswith("--config="):
-            config_path = Path(arg.split("=", 1)[1])
+        if arg == flag and idx + 1 < len(argv):
+            return argv[idx + 1]
+        if arg.startswith(f"{flag}="):
+            return arg.split("=", 1)[1]
+    return None
 
+
+def detect_initial_language(argv: list[str]) -> str:
+    lang_arg = _extract_cli_flag(argv, "--lang")
     if lang_arg:
         return lang_arg
 
+    config_raw = _extract_cli_flag(argv, "--config")
+    config_path = Path(config_raw) if config_raw else Path("config.yml")
     if config_path.exists():
         try:
             raw = yaml.safe_load(config_path.read_text(encoding="utf-8"))
-            if isinstance(raw, dict) and isinstance(raw.get("language"), str):
-                return raw["language"]
-        except Exception:
-            pass
+        except (OSError, yaml.YAMLError):
+            return "en"
+        if isinstance(raw, dict) and isinstance(raw.get("language"), str):
+            return raw["language"]
 
     return "en"
+
 
 AUDIT_FILE_PATTERNS = (
     "users_ids.txt",
@@ -154,15 +155,86 @@ class WrapperConfig(BaseModel):
         return self
 
 
-class PackageFinding(BaseModel):
+class _PackageFindingBase(BaseModel):
     package: str = Field(..., pattern=r"^[a-zA-Z0-9_]+(\.[a-zA-Z0-9_]+)+$")
     profile: str = Field(..., pattern=r"^u\d+$")
     reason: str = Field(..., min_length=5)
+
+
+class PackageFinding(_PackageFindingBase):
     risk: Literal["low", "medium", "high", "NEEDS VERIFICATION"]
 
 
-class SafePackageFinding(PackageFinding):
+class SafePackageFinding(_PackageFindingBase):
     risk: Literal["low"] = "low"
+
+
+def _collect_packages_by_profile(audit_dir: Path) -> dict[str, set[str]]:
+    packages_by_profile: dict[str, set[str]] = {}
+    for path in audit_dir.glob("packages_*.txt"):
+        match = re.match(r"^packages_(u\d+)_", path.name)
+        if not match:
+            continue
+        pkgs = packages_by_profile.setdefault(match.group(1), set())
+        for line in path.read_text(encoding="utf-8").splitlines():
+            if line.startswith("package:"):
+                pkgs.add(line.removeprefix("package:").strip())
+
+    services_file = audit_dir / "running_services.txt"
+    if services_file.exists():
+        svc_re = re.compile(r"^(u\d+)\s+([a-zA-Z0-9_]+(?:\.[a-zA-Z0-9_]+)+)/")
+        client_re = re.compile(r"\bc:([a-zA-Z0-9_]+(?:\.[a-zA-Z0-9_]+)+)\b")
+        for line in services_file.read_text(encoding="utf-8").splitlines():
+            m = svc_re.match(line.strip())
+            if not m:
+                continue
+            pkgs = packages_by_profile.setdefault(m.group(1), set())
+            pkgs.add(m.group(2))
+            pkgs.update(client_re.findall(line))
+
+    return packages_by_profile
+
+
+def _collect_known_profiles(audit_dir: Path) -> set[str]:
+    users_file = audit_dir / "users_ids.txt"
+    if not users_file.exists():
+        return set()
+    return {f"u{token}" for token in re.findall(r"\b\d+\b", users_file.read_text(encoding="utf-8"))}
+
+
+def _check_profiles_exist(
+    all_items: Sequence[_PackageFindingBase], known_profiles: set[str]
+) -> None:
+    if not known_profiles:
+        return
+    bad_profiles = [i.profile for i in all_items if i.profile not in known_profiles]
+    if bad_profiles:
+        raise ValueError(
+            f"Unknown profile IDs {sorted(set(bad_profiles))} (found in dump: {sorted(known_profiles)})"
+        )
+
+
+def _validate_findings_against_dump(
+    all_items: Sequence[_PackageFindingBase],
+    safe_items: Sequence[SafePackageFinding],
+    packages_by_profile: dict[str, set[str]],
+    known_profiles: set[str],
+) -> None:
+    _check_profiles_exist(all_items, known_profiles)
+
+    missing_pkgs = [
+        f"{i.profile}:{i.package}"
+        for i in all_items
+        if i.package not in packages_by_profile.get(i.profile, set())
+    ]
+    if missing_pkgs:
+        raise ValueError(
+            f"Hallucinated, misspelled, or wrong-profile packages not found in dump: {missing_pkgs}"
+        )
+
+    bad_risk = [i.package for i in safe_items if i.risk != "low"]
+    if bad_risk:
+        raise ValueError(f"safe_to_disable must only contain risk='low': {bad_risk}")
 
 
 class AuditReport(BaseModel):
@@ -176,60 +248,12 @@ class AuditReport(BaseModel):
         if audit_dir is None:
             return self
 
-        packages_by_profile: dict[str, set[str]] = {}
-        for path in audit_dir.glob("packages_*.txt"):
-            match = re.match(r"^packages_(u\d+)_", path.name)
-            if not match:
-                continue
-            profile = match.group(1)
-            pkgs = packages_by_profile.setdefault(profile, set())
-            for line in path.read_text(encoding="utf-8").splitlines():
-                if line.startswith("package:"):
-                    pkgs.add(line.removeprefix("package:").strip())
-
-        services_file = audit_dir / "running_services.txt"
-        if services_file.exists():
-            svc_re = re.compile(r"^(u\d+)\s+([a-zA-Z0-9_]+(?:\.[a-zA-Z0-9_]+)+)/")
-            client_re = re.compile(r"\bc:([a-zA-Z0-9_]+(?:\.[a-zA-Z0-9_]+)+)\b")
-            for line in services_file.read_text(encoding="utf-8").splitlines():
-                m = svc_re.match(line.strip())
-                if not m:
-                    continue
-                profile, svc_pkg = m.group(1), m.group(2)
-                pkgs = packages_by_profile.setdefault(profile, set())
-                pkgs.add(svc_pkg)
-                for client_pkg in client_re.findall(line):
-                    pkgs.add(client_pkg)
-
-        known_profiles: set[str] = set()
-        users_file = audit_dir / "users_ids.txt"
-        if users_file.exists():
-            for token in re.findall(r"\b\d+\b", users_file.read_text(encoding="utf-8")):
-                known_profiles.add(f"u{token}")
-
-        all_items = self.safe_to_disable + self.move_to_shelter + self.manual_review
-
-        if known_profiles:
-            bad_profiles = [i.profile for i in all_items if i.profile not in known_profiles]
-            if bad_profiles:
-                raise ValueError(
-                    f"Unknown profile IDs {sorted(set(bad_profiles))} (found in dump: {sorted(known_profiles)})"
-                )
-
-        missing_pkgs = [
-            f"{i.profile}:{i.package}"
-            for i in all_items
-            if i.package not in packages_by_profile.get(i.profile, set())
-        ]
-        if missing_pkgs:
-            raise ValueError(
-                f"Hallucinated, misspelled, or wrong-profile packages not found in dump: {missing_pkgs}"
-            )
-
-        bad_risk = [i.package for i in self.safe_to_disable if i.risk != "low"]
-        if bad_risk:
-            raise ValueError(f"safe_to_disable must only contain risk='low': {bad_risk}")
-
+        _validate_findings_against_dump(
+            [*self.safe_to_disable, *self.move_to_shelter, *self.manual_review],
+            self.safe_to_disable,
+            _collect_packages_by_profile(audit_dir),
+            _collect_known_profiles(audit_dir),
+        )
         return self
 
 
@@ -265,6 +289,7 @@ def run_adb(adb: str, args: list[str], serial: str | None = None, check: bool = 
 
     proc = subprocess.run(
         cmd,
+        check=False,
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -272,7 +297,9 @@ def run_adb(adb: str, args: list[str], serial: str | None = None, check: bool = 
         shell=False,
     )
     if check and proc.returncode != 0:
-        raise RuntimeError(f"ADB error ({' '.join(args)}): {proc.stderr.strip() or proc.stdout.strip()}")
+        raise RuntimeError(
+            f"ADB error ({' '.join(args)}): {proc.stderr.strip() or proc.stdout.strip()}"
+        )
     return proc.stdout
 
 
@@ -286,40 +313,61 @@ def list_adb_devices(adb: str) -> list[tuple[str, str]]:
     return devices
 
 
+def _choose_ready_device(ready: list[str], status: object) -> str:
+    if len(ready) == 1:
+        serial = ready[0]
+        console.print(t("step1.connected", serial=serial))
+        return serial
+    if hasattr(status, "stop"):
+        status.stop()  # type: ignore[attr-defined]
+    chosen = questionary.select(t("step1.select_device"), choices=ready).ask()
+    if not chosen:
+        sys.exit(1)
+    return chosen
+
+
+def _filtered_adb_devices(adb: str, preferred_serial: str | None) -> list[tuple[str, str]]:
+    devices = list_adb_devices(adb)
+    if preferred_serial:
+        return [d for d in devices if d[0] == preferred_serial]
+    return devices
+
+
 def wait_for_adb_device(adb: str, preferred_serial: str | None = None) -> str:
     console.print(Panel.fit(t("step1.panel")))
 
     announced_state: str | None = None
     with console.status(t("step1.waiting"), spinner="dots") as status:
         while True:
-            devices = list_adb_devices(adb)
-            if preferred_serial:
-                devices = [d for d in devices if d[0] == preferred_serial]
-
+            devices = _filtered_adb_devices(adb, preferred_serial)
             ready = [serial for serial, state in devices if state == "device"]
-            unauthorized = [serial for serial, state in devices if state == "unauthorized"]
-
             if ready:
-                if len(ready) == 1:
-                    serial = ready[0]
-                    console.print(t("step1.connected", serial=serial))
-                    return serial
-                status.stop()
-                chosen = questionary.select(t("step1.select_device"), choices=ready).ask()
-                if not chosen:
-                    sys.exit(1)
-                return chosen
+                return _choose_ready_device(ready, status)
 
-            if unauthorized:
-                if announced_state != "unauthorized":
-                    status.update(t("step1.unauthorized"))
-                    announced_state = "unauthorized"
-            else:
-                if announced_state != "empty":
-                    status.update(t("step1.no_device"))
-                    announced_state = "empty"
+            unauthorized = any(state == "unauthorized" for _, state in devices)
+            next_state = "unauthorized" if unauthorized else "empty"
+            if announced_state != next_state:
+                status.update(t("step1.unauthorized" if unauthorized else "step1.no_device"))
+                announced_state = next_state
 
             time.sleep(1.5)
+
+
+def _dump_profile_packages(adb: str, serial: str, uid: str, out_dir: Path) -> int:
+    total_for_uid = 0
+    for flag, suffix in (
+        ("-e", "enabled"),
+        ("-3", "3rdparty"),
+        ("-d", "disabled"),
+        ("-u", "all_uninstalled"),
+    ):
+        raw = run_adb(adb, ["shell", "pm", "list", "packages", flag, "--user", uid], serial=serial)
+        lines = sorted(line.strip() for line in raw.replace("\r", "").splitlines() if line.strip())
+        total_for_uid += len(lines)
+        (out_dir / f"packages_u{uid}_{suffix}.txt").write_text(
+            "\n".join(lines) + ("\n" if lines else ""), encoding="utf-8"
+        )
+    return total_for_uid
 
 
 def dump_android_state(adb: str, serial: str, out_dir: Path) -> Path:
@@ -327,33 +375,16 @@ def dump_android_state(adb: str, serial: str, out_dir: Path) -> Path:
     out_dir.mkdir(parents=True, exist_ok=True)
 
     users_raw = run_adb(adb, ["shell", "pm", "list", "users"], serial=serial)
-    user_ids = sorted(set(re.findall(r"UserInfo\{(\d+):", users_raw)), key=int)
-    if not user_ids:
-        user_ids = ["0"]
-
+    user_ids = sorted(set(re.findall(r"UserInfo\{(\d+):", users_raw)), key=int) or ["0"]
     (out_dir / "users_ids.txt").write_text(" ".join(user_ids) + "\n", encoding="utf-8")
 
-    empty_profiles: list[str] = []
-    for uid in user_ids:
-        total_for_uid = 0
-        for flag, suffix in (
-            ("-e", "enabled"),
-            ("-3", "3rdparty"),
-            ("-d", "disabled"),
-            ("-u", "all_uninstalled"),
-        ):
-            raw = run_adb(adb, ["shell", "pm", "list", "packages", flag, "--user", uid], serial=serial)
-            lines = sorted(line.strip() for line in raw.replace("\r", "").splitlines() if line.strip())
-            total_for_uid += len(lines)
-            (out_dir / f"packages_u{uid}_{suffix}.txt").write_text(
-                "\n".join(lines) + ("\n" if lines else ""), encoding="utf-8"
-            )
-        if total_for_uid == 0:
-            empty_profiles.append(f"u{uid}")
+    empty_profiles = [
+        f"u{uid}" for uid in user_ids if _dump_profile_packages(adb, serial, uid, out_dir) == 0
+    ]
 
     services_raw = run_adb(adb, ["shell", "dumpsys", "activity", "services"], serial=serial)
     service_pattern = re.compile(r"ServiceRecord\{[^}]*\s(u\d+\s+[^}]+)\}")
-    services = sorted(set(m.strip() for m in service_pattern.findall(services_raw.replace("\r", ""))))
+    services = sorted({m.strip() for m in service_pattern.findall(services_raw.replace("\r", ""))})
     (out_dir / "running_services.txt").write_text(
         "\n".join(services) + ("\n" if services else ""), encoding="utf-8"
     )
@@ -436,48 +467,59 @@ def extract_json_payload(raw_text: str, envelope_key: str | None = None) -> str:
     raise ValueError("No valid JSON object found in agent output.")
 
 
+def _build_agent_command(
+    binary: str,
+    agent: AgentConfig,
+    prompt: str,
+    prompt_file: Path,
+    output_file: Path,
+    schema_file: Path,
+    audit_dir: Path,
+) -> list[str]:
+    placeholders = {
+        "prompt": prompt,
+        "prompt_file": str(prompt_file),
+        "output_file": str(output_file),
+        "schema_file": str(schema_file),
+        "audit_dir": str(audit_dir.resolve()),
+    }
+    cmd = [binary, *(arg.format(**placeholders) for arg in agent.command[1:])]
+    if os.name == "nt":
+        cmdline_len = sum(len(part) + 3 for part in cmd)
+        if cmdline_len > 30_000:
+            raise RuntimeError(t("errors.windows_cmdline_limit", length=cmdline_len))
+    return cmd
+
+
 def run_agent_once(agent: AgentConfig, prompt: str, audit_dir: Path) -> AuditReport:
     binary = shutil.which(agent.command[0])
     if not binary:
         raise FileNotFoundError(t("errors.agent_binary_not_found", binary=agent.command[0]))
 
     with tempfile.TemporaryDirectory(
-            prefix="andro_audit_",
-            ignore_cleanup_errors=True,
-        ) as tmp:
-
+        prefix="andro_audit_",
+        ignore_cleanup_errors=True,
+    ) as tmp:
         tmp_path = Path(tmp)
         prompt_file = tmp_path / "prompt.md"
         output_file = tmp_path / "audit_result.json"
         schema_file = tmp_path / "schema.json"
 
         prompt_file.write_text(prompt, encoding="utf-8")
-        schema_file.write_text(json.dumps(AuditReport.model_json_schema(), indent=2), encoding="utf-8")
-
-        placeholders = {
-            "prompt": prompt,
-            "prompt_file": str(prompt_file),
-            "output_file": str(output_file),
-            "schema_file": str(schema_file),
-            "audit_dir": str(audit_dir.resolve()),
-        }
-
-        cmd = [binary, *(arg.format(**placeholders) for arg in agent.command[1:])]
-        if os.name == "nt":
-            cmdline_len = sum(len(part) + 3 for part in cmd)
-            if cmdline_len > 30_000:
-                raise RuntimeError(t("errors.windows_cmdline_limit", length=cmdline_len))
-        env = {**os.environ, **agent.env}
-
-        run_kwargs = (
-            {"input": prompt}
-            if agent.input_mode == "stdin"
-            else {"stdin": subprocess.DEVNULL}
+        schema_file.write_text(
+            json.dumps(AuditReport.model_json_schema(), indent=2), encoding="utf-8"
         )
+
+        cmd = _build_agent_command(
+            binary, agent, prompt, prompt_file, output_file, schema_file, audit_dir
+        )
+        env = {**os.environ, **agent.env}
 
         proc = subprocess.run(
             cmd,
-            **run_kwargs,
+            check=False,
+            input=prompt if agent.input_mode == "stdin" else None,
+            stdin=None if agent.input_mode == "stdin" else subprocess.DEVNULL,
             cwd=tmp_path,
             capture_output=True,
             text=True,
@@ -489,7 +531,9 @@ def run_agent_once(agent: AgentConfig, prompt: str, audit_dir: Path) -> AuditRep
         )
 
         if proc.returncode != 0:
-            raise RuntimeError(t("errors.agent_exit_code", code=proc.returncode, stderr=proc.stderr[:1500]))
+            raise RuntimeError(
+                t("errors.agent_exit_code", code=proc.returncode, stderr=proc.stderr[:1500])
+            )
 
         if agent.output_mode == "file":
             if not output_file.exists():
@@ -532,7 +576,7 @@ def run_agent_with_retry(
 
 
 def render_markdown(report: AuditReport) -> str:
-    def table(items: list[PackageFinding]) -> str:
+    def table(items: Sequence[PackageFinding | SafePackageFinding]) -> str:
         if not items:
             return t("report.empty")
         rows = [
@@ -582,7 +626,7 @@ def is_potentially_critical(package: str) -> bool:
     return any(tok in low for tok in CRITICAL_PACKAGE_TOKENS)
 
 
-def select_packages_to_disable(report: AuditReport) -> list[PackageFinding]:
+def select_packages_to_disable(report: AuditReport) -> list[SafePackageFinding]:
     console.print(Panel.fit(t("step5.panel")))
     print_report_tables(report)
 
@@ -601,7 +645,7 @@ def select_packages_to_disable(report: AuditReport) -> list[PackageFinding]:
             )
         )
 
-    selected: list[PackageFinding] | None = questionary.checkbox(
+    selected: list[SafePackageFinding] | None = questionary.checkbox(
         t("step5.select_prompt"),
         choices=choices,
     ).ask()
@@ -612,7 +656,7 @@ def select_packages_to_disable(report: AuditReport) -> list[PackageFinding]:
 def execute_disable(
     adb: str | None,
     serial: str | None,
-    items: list[PackageFinding],
+    items: Sequence[SafePackageFinding],
     out_dir: Path,
     dry_run: bool,
 ) -> None:
@@ -648,16 +692,18 @@ def execute_disable(
                 ["shell", "pm", "disable-user", "--user", uid, item.package],
                 serial=active_serial,
             )
-            console.print(t("step6.ok", profile=item.profile, package=item.package, output=out.strip()))
+            console.print(
+                t("step6.ok", profile=item.profile, package=item.package, output=out.strip())
+            )
             disabled.append(RollbackEntry(package=item.package, profile=item.profile))
         except RuntimeError as exc:
             console.print(t("step6.error", profile=item.profile, package=item.package, error=exc))
 
     if disabled:
-        ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+        ts = datetime.now(UTC).strftime("%Y%m%d_%H%M%S")
         rollback_path = out_dir / f"rollback_{ts}.json"
         record = RollbackRecord(
-            created_at=datetime.now(timezone.utc).isoformat(),
+            created_at=datetime.now(UTC).isoformat(),
             device_serial=active_serial,
             entries=disabled,
         )
@@ -671,7 +717,9 @@ def execute_disable(
 
 def run_rollback(rollback_path: Path | None, dry_run: bool) -> None:
     if rollback_path is None:
-        candidates = sorted(Path(".").rglob("rollback_*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
+        candidates = sorted(
+            Path().rglob("rollback_*.json"), key=lambda p: p.stat().st_mtime, reverse=True
+        )
         if not candidates:
             console.print(t("errors.no_rollback_file"))
             sys.exit(1)
@@ -680,7 +728,12 @@ def run_rollback(rollback_path: Path | None, dry_run: bool) -> None:
     record = RollbackRecord.model_validate_json(rollback_path.read_text(encoding="utf-8"))
     console.print(
         Panel.fit(
-            t("rollback.panel", path=rollback_path, date=record.created_at, count=len(record.entries))
+            t(
+                "rollback.panel",
+                path=rollback_path,
+                date=record.created_at,
+                count=len(record.entries),
+            )
         )
     )
 
@@ -702,10 +755,21 @@ def run_rollback(rollback_path: Path | None, dry_run: bool) -> None:
     for entry in record.entries:
         uid = entry.profile.removeprefix("u")
         try:
-            out = run_adb(adb, ["shell", "pm", "enable", "--user", uid, entry.package], serial=serial)
-            console.print(t("rollback.restored", profile=entry.profile, package=entry.package, output=out.strip()))
+            out = run_adb(
+                adb, ["shell", "pm", "enable", "--user", uid, entry.package], serial=serial
+            )
+            console.print(
+                t(
+                    "rollback.restored",
+                    profile=entry.profile,
+                    package=entry.package,
+                    output=out.strip(),
+                )
+            )
         except RuntimeError as exc:
-            console.print(t("rollback.error", profile=entry.profile, package=entry.package, error=exc))
+            console.print(
+                t("rollback.error", profile=entry.profile, package=entry.package, error=exc)
+            )
 
 
 # ============================================================================
@@ -720,8 +784,12 @@ def parse_args() -> argparse.Namespace:
 
     p_audit = sub.add_parser("audit", help=t("cli.audit_help"))
     p_audit.add_argument("--lang", type=str, default=argparse.SUPPRESS, help=t("cli.lang_help"))
-    p_audit.add_argument("--config", type=Path, default=Path("config.yml"), help=t("cli.config_help"))
-    p_audit.add_argument("--prompt", type=Path, default=Path("prompt.md"), help=t("cli.prompt_help"))
+    p_audit.add_argument(
+        "--config", type=Path, default=Path("config.yml"), help=t("cli.config_help")
+    )
+    p_audit.add_argument(
+        "--prompt", type=Path, default=Path("prompt.md"), help=t("cli.prompt_help")
+    )
     p_audit.add_argument("--agent", type=str, default=None, help=t("cli.agent_help"))
     p_audit.add_argument("--skip-dump", type=Path, default=None, help=t("cli.skip_dump_help"))
     p_audit.add_argument("--retries", type=int, default=1, help=t("cli.retries_help"))
