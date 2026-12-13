@@ -35,7 +35,7 @@ class Translator:
     def language_name(self) -> str:
         return self._strings.get("language_name", "English")
 
-    def t(self, key: str, **kwargs: object) -> str:
+    def t(self, key: str, /, **kwargs: object) -> str:
         template = self._strings.get(key, key)
         return template.format(**kwargs) if kwargs else template
 
@@ -55,7 +55,7 @@ def get_translator() -> Translator:
     return TR
 
 
-def t(key: str, **kwargs: object) -> str:
+def t(key: str, /, **kwargs: object) -> str:
     return TR.t(key, **kwargs)
 
 

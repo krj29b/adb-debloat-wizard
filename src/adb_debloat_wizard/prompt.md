@@ -14,3 +14,6 @@ Analyze the provided Android phone audit dump files (main profile `u0` and Shelt
    - Identify preinstalled bloatware, OEM telemetry/diagnostics services, and ad SDKs (e.g., Meta App Manager/Installer, OEM analytics).
 3. **Active background services (`running_services.txt`):**
    - Map running services to their packages and flag those running in the background without a justified reason (especially in `u0`, as well as unfrozen services in the Shelter work profile).
+4. **High-privilege access and privacy posture (`device_admins.txt`, `special_access.txt`, `privacy_settings.txt`, if present):**
+   - Flag unexpected Device Admins, Accessibility services, Notification Listeners, or apps granted `SYSTEM_ALERT_WINDOW`, `GET_USAGE_STATS`, or `REQUEST_INSTALL_PACKAGES` under `manual_review` (do not place them in `safe_to_disable` unless confirmed low-risk bloatware).
+   - Note any weakened privacy settings (e.g., `private_dns_mode`, background Wi-Fi/BLE scanning) when relevant to flagged telemetry packages.

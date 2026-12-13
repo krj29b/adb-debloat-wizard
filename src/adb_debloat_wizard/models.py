@@ -157,8 +157,19 @@ class AuditReport(BaseModel):
 
 
 class RollbackEntry(BaseModel):
-    package: str
-    profile: str
+    action: Literal[
+        "disable_user",
+        "uninstall_user",
+        "appops_set",
+        "standby_bucket",
+        "setting_put",
+    ] = "disable_user"
+    package: str = ""
+    profile: str = "u0"
+    op: str | None = None
+    namespace: Literal["global", "secure", "system"] | None = None
+    key: str | None = None
+    previous_value: str | None = None
 
 
 class RollbackRecord(BaseModel):

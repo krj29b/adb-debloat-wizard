@@ -23,6 +23,9 @@ AUDIT_FILE_PATTERNS = (
     "users_ids.txt",
     "packages_*.txt",
     "running_services.txt",
+    "device_admins.txt",
+    "special_access.txt",
+    "privacy_settings.txt",
 )
 
 

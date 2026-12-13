@@ -13,7 +13,19 @@ import yaml
 from rich.panel import Panel
 from rich.table import Table
 
-from adb_debloat_wizard.adb import dump_android_state, find_adb, run_adb, wait_for_adb_device
+from adb_debloat_wizard.adb import (
+    APPOPS_RESTRICT_OPS,
+    HARDENING_OPTIONS,
+    HardeningOption,
+    build_rollback_adb_args,
+    dump_android_state,
+    find_adb,
+    get_appop_mode,
+    get_standby_bucket,
+    read_setting,
+    run_adb,
+    wait_for_adb_device,
+)
 from adb_debloat_wizard.agent import run_agent_with_retry
 from adb_debloat_wizard.i18n import console, detect_initial_language, set_language, t
 from adb_debloat_wizard.models import (
@@ -113,6 +125,41 @@ def select_packages_to_disable(report: AuditReport) -> list[SafePackageFinding]:
     return selected or []
 
 
+def _uninstall_fallback(
+    adb_bin: str, active_serial: str, failed_items: Sequence[SafePackageFinding]
+) -> list[RollbackEntry]:
+    if not failed_items:
+        return []
+    if not questionary.confirm(
+        t("step6.confirm_uninstall_fallback", count=len(failed_items)), default=False
+    ).ask():
+        return []
+
+    uninstalled: list[RollbackEntry] = []
+    for item in failed_items:
+        uid = item.profile.removeprefix("u")
+        try:
+            out = run_adb(
+                adb_bin,
+                ["shell", "pm", "uninstall", "-k", "--user", uid, item.package],
+                serial=active_serial,
+            )
+            console.print(
+                t(
+                    "step6.uninstall_ok",
+                    profile=item.profile,
+                    package=item.package,
+                    output=out.strip(),
+                )
+            )
+            uninstalled.append(
+                RollbackEntry(action="uninstall_user", package=item.package, profile=item.profile)
+            )
+        except RuntimeError as exc:
+            console.print(t("step6.error", profile=item.profile, package=item.package, error=exc))
+    return uninstalled
+
+
 def execute_disable(
     adb: str | None,
     serial: str | None,
@@ -143,6 +190,7 @@ def execute_disable(
     adb_bin = adb or find_adb()
     active_serial = wait_for_adb_device(adb_bin, preferred_serial=serial)
     disabled: list[RollbackEntry] = []
+    failed_items: list[SafePackageFinding] = []
 
     for item in items:
         uid = item.profile.removeprefix("u")
@@ -158,21 +206,142 @@ def execute_disable(
             disabled.append(RollbackEntry(package=item.package, profile=item.profile))
         except RuntimeError as exc:
             console.print(t("step6.error", profile=item.profile, package=item.package, error=exc))
+            failed_items.append(item)
+
+    disabled.extend(_uninstall_fallback(adb_bin, active_serial, failed_items))
 
     if disabled:
-        ts = datetime.now(UTC).strftime("%Y%m%d_%H%M%S")
-        rollback_path = out_dir / f"rollback_{ts}.json"
-        record = RollbackRecord(
-            created_at=datetime.now(UTC).isoformat(),
-            device_serial=active_serial,
-            entries=disabled,
-        )
-        rollback_path.write_text(record.model_dump_json(indent=2), encoding="utf-8")
-        console.print(t("step6.rollback_saved", path=rollback_path))
+        _save_rollback_record(out_dir, active_serial, disabled)
 
         if questionary.confirm(t("step6.confirm_reboot"), default=False).ask():
             run_adb(adb_bin, ["reboot"], serial=active_serial)
             console.print(t("step6.reboot_sent"))
+
+
+def _save_rollback_record(out_dir: Path, device_serial: str, entries: list[RollbackEntry]) -> Path:
+    ts = datetime.now(UTC).strftime("%Y%m%d_%H%M%S")
+    rollback_path = out_dir / f"rollback_{ts}.json"
+    record = RollbackRecord(
+        created_at=datetime.now(UTC).isoformat(),
+        device_serial=device_serial,
+        entries=entries,
+    )
+    rollback_path.write_text(record.model_dump_json(indent=2), encoding="utf-8")
+    console.print(t("step6.rollback_saved", path=rollback_path))
+    return rollback_path
+
+
+def select_packages_to_restrict(report: AuditReport) -> list[PackageFinding]:
+    if not report.move_to_shelter:
+        return []
+    console.print(Panel.fit(t("restrict.panel")))
+    choices = []
+    for item in report.move_to_shelter:
+        warn = t("step5.critical_warning") if is_potentially_critical(item.package) else ""
+        choices.append(
+            questionary.Choice(
+                title=f"[{item.profile}] {item.package} — {item.reason}{warn}",
+                value=item,
+                checked=False,
+            )
+        )
+    selected: list[PackageFinding] | None = questionary.checkbox(
+        t("restrict.select_prompt"),
+        choices=choices,
+    ).ask()
+    return selected or []
+
+
+def _apply_restrict_item(
+    adb_bin: str, active_serial: str, item: PackageFinding
+) -> list[RollbackEntry]:
+    uid = item.profile.removeprefix("u")
+    entries: list[RollbackEntry] = []
+    for op in APPOPS_RESTRICT_OPS:
+        prev_mode = get_appop_mode(adb_bin, active_serial, uid, item.package, op)
+        try:
+            run_adb(
+                adb_bin,
+                ["shell", "cmd", "appops", "set", "--user", uid, item.package, op, "ignore"],
+                serial=active_serial,
+            )
+            console.print(t("restrict.ok", profile=item.profile, package=item.package, action=op))
+            entries.append(
+                RollbackEntry(
+                    action="appops_set",
+                    package=item.package,
+                    profile=item.profile,
+                    op=op,
+                    previous_value=prev_mode,
+                )
+            )
+        except RuntimeError as exc:
+            console.print(
+                t("restrict.error", profile=item.profile, package=item.package, error=exc)
+            )
+
+    prev_bucket = get_standby_bucket(adb_bin, active_serial, uid, item.package)
+    try:
+        run_adb(
+            adb_bin,
+            ["shell", "am", "set-standby-bucket", "--user", uid, item.package, "restricted"],
+            serial=active_serial,
+        )
+        console.print(
+            t(
+                "restrict.ok",
+                profile=item.profile,
+                package=item.package,
+                action="standby=restricted",
+            )
+        )
+        entries.append(
+            RollbackEntry(
+                action="standby_bucket",
+                package=item.package,
+                profile=item.profile,
+                previous_value=prev_bucket,
+            )
+        )
+    except RuntimeError as exc:
+        console.print(t("restrict.error", profile=item.profile, package=item.package, error=exc))
+    return entries
+
+
+def execute_restrict(
+    adb: str | None,
+    serial: str | None,
+    items: Sequence[PackageFinding],
+    out_dir: Path,
+    dry_run: bool,
+) -> list[RollbackEntry]:
+    if not items:
+        return []
+
+    if dry_run:
+        console.print(t("restrict.dry_run"))
+        for item in items:
+            uid = item.profile.removeprefix("u")
+            for op in APPOPS_RESTRICT_OPS:
+                console.print(f"  adb shell cmd appops set --user {uid} {item.package} {op} ignore")
+            console.print(
+                f"  adb shell am set-standby-bucket --user {uid} {item.package} restricted"
+            )
+        return []
+
+    if not questionary.confirm(t("restrict.confirm", count=len(items)), default=False).ask():
+        console.print(t("restrict.cancelled"))
+        return []
+
+    adb_bin = adb or find_adb()
+    active_serial = wait_for_adb_device(adb_bin, preferred_serial=serial)
+    recorded: list[RollbackEntry] = []
+    for item in items:
+        recorded.extend(_apply_restrict_item(adb_bin, active_serial, item))
+
+    if recorded:
+        _save_rollback_record(out_dir, active_serial, recorded)
+    return recorded
 
 
 def run_rollback(rollback_path: Path | None, dry_run: bool) -> None:
@@ -199,8 +368,7 @@ def run_rollback(rollback_path: Path | None, dry_run: bool) -> None:
 
     if dry_run:
         for entry in record.entries:
-            uid = entry.profile.removeprefix("u")
-            console.print(f"  adb shell pm enable --user {uid} {entry.package}")
+            console.print(f"  adb {' '.join(build_rollback_adb_args(entry))}")
         return
 
     if not questionary.confirm(
@@ -213,23 +381,92 @@ def run_rollback(rollback_path: Path | None, dry_run: bool) -> None:
     adb = find_adb()
     serial = wait_for_adb_device(adb)
     for entry in record.entries:
-        uid = entry.profile.removeprefix("u")
         try:
-            out = run_adb(
-                adb, ["shell", "pm", "enable", "--user", uid, entry.package], serial=serial
-            )
+            out = run_adb(adb, build_rollback_adb_args(entry), serial=serial)
             console.print(
                 t(
                     "rollback.restored",
                     profile=entry.profile,
                     package=entry.package,
-                    output=out.strip(),
+                    output=out.strip() or entry.action,
                 )
             )
         except RuntimeError as exc:
             console.print(
                 t("rollback.error", profile=entry.profile, package=entry.package, error=exc)
             )
+
+
+def select_hardening_options() -> list[HardeningOption]:
+    console.print(Panel.fit(t("harden.panel")))
+    choices = [
+        questionary.Choice(title=t(opt.label_key), value=opt, checked=False)
+        for opt in HARDENING_OPTIONS
+    ]
+    selected: list[HardeningOption] | None = questionary.checkbox(
+        t("harden.select_prompt"),
+        choices=choices,
+    ).ask()
+    return selected or []
+
+
+def _apply_hardening_option(
+    adb_bin: str, active_serial: str, option: HardeningOption
+) -> list[RollbackEntry]:
+    entries: list[RollbackEntry] = []
+    for namespace, key, value in option.settings:
+        prev = read_setting(adb_bin, active_serial, namespace, key)
+        try:
+            run_adb(
+                adb_bin,
+                ["shell", "settings", "put", namespace, key, value],
+                serial=active_serial,
+            )
+            console.print(t("harden.ok", namespace=namespace, key=key, value=value))
+            entries.append(
+                RollbackEntry(
+                    action="setting_put",
+                    namespace=namespace,
+                    key=key,
+                    previous_value=prev,
+                )
+            )
+        except RuntimeError as exc:
+            console.print(t("harden.error", namespace=namespace, key=key, error=exc))
+    return entries
+
+
+def execute_hardening(
+    adb: str | None,
+    serial: str | None,
+    options: Sequence[HardeningOption],
+    out_dir: Path,
+    dry_run: bool,
+) -> list[RollbackEntry]:
+    if not options:
+        return []
+
+    if dry_run:
+        console.print(t("harden.dry_run"))
+        for opt in options:
+            for namespace, key, value in opt.settings:
+                console.print(f"  adb shell settings put {namespace} {key} {value}")
+        return []
+
+    if not questionary.confirm(t("harden.confirm", count=len(options)), default=False).ask():
+        console.print(t("harden.cancelled"))
+        return []
+
+    adb_bin = adb or find_adb()
+    active_serial = wait_for_adb_device(adb_bin, preferred_serial=serial)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    recorded: list[RollbackEntry] = []
+    for opt in options:
+        recorded.extend(_apply_hardening_option(adb_bin, active_serial, opt))
+
+    if recorded:
+        _save_rollback_record(out_dir, active_serial, recorded)
+    return recorded
 
 
 def parse_args() -> argparse.Namespace:
@@ -249,6 +486,10 @@ def parse_args() -> argparse.Namespace:
     p_audit.add_argument("--retries", type=int, default=1, help=t("cli.retries_help"))
     p_audit.add_argument("--dry-run", action="store_true", help=t("cli.dry_run_audit_help"))
 
+    p_harden = sub.add_parser("harden", help=t("cli.harden_help"))
+    p_harden.add_argument("--lang", type=str, default=argparse.SUPPRESS, help=t("cli.lang_help"))
+    p_harden.add_argument("--dry-run", action="store_true", help=t("cli.dry_run_harden_help"))
+
     p_rb = sub.add_parser("rollback", help=t("cli.rollback_help"))
     p_rb.add_argument("--lang", type=str, default=argparse.SUPPRESS, help=t("cli.lang_help"))
     p_rb.add_argument("file", type=Path, nargs="?", default=None, help=t("cli.rollback_file_help"))
@@ -257,16 +498,13 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def main() -> None:
-    set_language(detect_initial_language(sys.argv[1:]), warn_missing=False)
-    args = parse_args()
+def _run_harden_command(dry_run: bool) -> None:
+    options = select_hardening_options()
+    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+    execute_hardening(None, None, options, Path("audits") / f"harden_{ts}", dry_run=dry_run)
 
-    if args.command == "rollback":
-        if args.lang:
-            set_language(args.lang)
-        run_rollback(args.file, dry_run=args.dry_run)
-        return
 
+def _run_audit_command(args: argparse.Namespace) -> None:
     cfg = WrapperConfig.model_validate(yaml.safe_load(args.config.read_text(encoding="utf-8")))
     set_language(args.lang or cfg.language)
 
@@ -308,3 +546,25 @@ def main() -> None:
 
     selected = select_packages_to_disable(report)
     execute_disable(adb, serial, selected, audit_dir, dry_run=args.dry_run)
+
+    restricted = select_packages_to_restrict(report)
+    execute_restrict(adb, serial, restricted, audit_dir, dry_run=args.dry_run)
+
+
+def main() -> None:
+    set_language(detect_initial_language(sys.argv[1:]), warn_missing=False)
+    args = parse_args()
+
+    if args.command == "rollback":
+        if args.lang:
+            set_language(args.lang)
+        run_rollback(args.file, dry_run=args.dry_run)
+        return
+
+    if args.command == "harden":
+        if args.lang:
+            set_language(args.lang)
+        _run_harden_command(dry_run=args.dry_run)
+        return
+
+    _run_audit_command(args)

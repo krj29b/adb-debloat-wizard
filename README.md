@@ -45,7 +45,17 @@ uv run wizard.py audit --skip-dump ./android_audit --dry-run
 uv run wizard.py audit --agent claude --lang pl
 ```
 
-### 4. Roll back disabled packages
+### 4. Apply reversible system-wide hardening (`harden`)
+
+```bash
+# Interactive privacy/telemetry settings checklist (snapshots prior values for rollback)
+uv run wizard.py harden
+
+# Preview `adb shell settings put` commands without executing
+uv run wizard.py harden --dry-run
+```
+
+### 5. Roll back disabled packages, restrictions, or settings
 
 ```bash
 # Restore packages from the most recent rollback_*.json found in the workspace
@@ -65,7 +75,7 @@ uv run wizard.py rollback --dry-run
 ### Global Options
 
 ```bash
-uv run wizard.py [--lang LANG] {audit,rollback} ...
+uv run wizard.py [--lang LANG] {audit,harden,rollback} ...
 ```
 
 | Option | Description |
@@ -89,6 +99,17 @@ uv run wizard.py audit [OPTIONS]
 | `--retries N` | `1` | Number of retry attempts if Pydantic/dump validation fails. |
 | `--dry-run` | `False` | Print `adb shell pm disable-user` commands instead of executing them. |
 
+### `harden` Subcommand
+
+```bash
+uv run wizard.py harden [OPTIONS]
+```
+
+| Option | Default | Description |
+| :--- | :--- | :--- |
+| `--lang LANG` | From `config.yml` (`en`) | Override UI language. |
+| `--dry-run` | `False` | Print `adb shell settings put` commands without executing them. |
+
 ### `rollback` Subcommand
 
 ```bash
@@ -110,11 +131,14 @@ uv run wizard.py rollback [OPTIONS] [FILE]
    - `users_ids.txt` (via `pm list users`)
    - `packages_u<id>_enabled.txt`, `packages_u<id>_3rdparty.txt`, `packages_u<id>_disabled.txt`, `packages_u<id>_all_uninstalled.txt` for each profile
    - `running_services.txt` (via `dumpsys activity services`)
+   - `device_admins.txt` (active Device/Profile Owners & Admins via `dumpsys device_policy`)
+   - `special_access.txt` (Accessibility services, Notification Listeners, and `SYSTEM_ALERT_WINDOW` / `GET_USAGE_STATS` / `REQUEST_INSTALL_PACKAGES` grants per profile)
+   - `privacy_settings.txt` (Private DNS, background Wi-Fi/BLE scanning, lockscreen notifications, and crash reporting posture)
    Once this step finishes, you can safely disconnect your phone during AI analysis.
 3. **Step 3 — AI Analysis**: Combines `prompt.md`, all dump files (wrapped in `<file name="...">` tags), the `AuditReport` JSON Schema, and the output-language instruction. Runs the selected agent inside an isolated temporary directory.
 4. **Step 4 — Pydantic Validation & Artifacts**: Parses the JSON output (unwrapping `stdout_envelope_key` if configured) and validates every `(profile, package)` against the dump. Saves `audit_result.json` and `audit_result.md` inside the audit directory.
 5. **Step 5 — Interactive Review**: Displays three tables (`safe_to_disable`, `move_to_shelter`, `manual_review`) and opens a checkbox selector for `safe_to_disable`. Potentially critical package names are automatically unchecked and marked with a warning.
-6. **Step 6 — Disable & Rollback Snapshot**: Asks for final confirmation, runs `adb shell pm disable-user --user <uid> <package>` for each selected item, writes `rollback_<YYYYMMDD_HHMMSS>.json` in the audit directory, and optionally offers to reboot the device.
+6. **Step 6 — Disable, Soft Restrictions & Rollback Snapshot**: Asks for final confirmation, runs `adb shell pm disable-user --user <uid> <package>` for each selected `safe_to_disable` item (offering reversible `pm uninstall -k --user` fallback for stubs that refuse `disable-user`), writes `rollback_<YYYYMMDD_HHMMSS>.json`, and optionally offers to reboot the device. If `move_to_shelter` items are present, you can also optionally apply **soft restrictions** (`RUN_IN_BACKGROUND ignore`, `RUN_ANY_IN_BACKGROUND ignore`, `READ_CLIPBOARD ignore`, and `am set-standby-bucket ... restricted`) while snapshotting prior values into a typed rollback file so `rollback` restores every action (`pm enable`, `pm install-existing`, `cmd appops set`, `am set-standby-bucket`, `settings put`/`delete`).
 
 ---
 
