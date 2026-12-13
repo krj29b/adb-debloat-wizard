@@ -480,3 +480,355 @@ def test_recovery_discovery_scoped_to_dedicated_directory(tmp_path: Path) -> Non
         p.write_text("{}", encoding="utf-8")
 
     assert recovery.discover_latest_recovery_file(recovery_dir) == target
+
+
+def test_r01_legacy_setting_preservation_double_reload_and_invalid_replacement_guard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    i18n.set_language("en")
+    legacy_path = tmp_path / "rollback_20261213_100000_leg.json"
+    original_payload = json.dumps(
+        {
+            "created_at": "2026-12-13T10:00:00+00:00",
+            "device_serial": "DEVICE_A",
+            "entries": [
+                {"action": "disable_user", "package": "com.example.ok", "profile": "u0"},
+                {
+                    "action": "setting_put",
+                    "namespace": "global",
+                    "key": "wifi_scan_always_enabled",
+                    "previous_value": "1",
+                },
+            ],
+        },
+        indent=2,
+    )
+    legacy_path.write_text(original_payload, encoding="utf-8")
+
+    def fake_run_adb_result(
+        _adb: str, args: list[str], serial: str | None = None, timeout: float = 10.0
+    ) -> adb.AdbCommandResult:
+        if args == ["devices"]:
+            return adb.AdbCommandResult(0, "List of devices attached\nDEVICE_A\tdevice\n", "")
+        if args[:3] == ["shell", "settings", "get"]:
+            return adb.AdbCommandResult(1, "", "error: device offline")
+        if args[:4] == ["shell", "pm", "list", "packages"]:
+            return adb.AdbCommandResult(
+                0, "package:com.example.ok\n" if args[4] == "-d" else "", ""
+            )
+        if args[:3] == ["shell", "pm", "enable"]:
+            return adb.AdbCommandResult(1, "", "device disconnected")
+        return adb.AdbCommandResult(0, "", "")
+
+    monkeypatch.setattr(adb, "run_adb_result", fake_run_adb_result)
+
+    record = recovery.load_recovery_record(legacy_path)
+    summary = recovery.execute_rollback_record("adb", record, legacy_path)
+    assert summary.skipped_uncertain == 1
+    assert summary.failed == 1
+    assert summary.is_complete is False
+
+    # Original legacy file preserved in .v1.bak and ignored by recovery discovery
+    backup = recovery.legacy_v1_backup_path(legacy_path)
+    assert backup.read_text(encoding="utf-8") == original_payload
+    assert recovery.discover_latest_recovery_file(tmp_path) == legacy_path
+
+    # Reload twice and verify both entries remain readable without fabricating intended_value
+    reloaded1 = recovery.load_recovery_record(legacy_path)
+    reloaded2 = recovery.load_recovery_record(legacy_path)
+    assert len(reloaded1.entries) == 2
+    assert len(reloaded2.entries) == 2
+    assert isinstance(reloaded2.entries[0], models.DisableUserRollbackEntry)
+    setting_entry = reloaded2.entries[1]
+    assert isinstance(setting_entry, models.SettingRollbackEntry)
+    assert setting_entry.status == "uncertain"
+    assert setting_entry.intended_value is None
+    assert setting_entry.intended_value_unavailable is True
+
+    # Invalid replacement must be rejected before touching the last valid file on disk
+    last_valid_bytes = legacy_path.read_bytes()
+    bad_record = models.RollbackRecord(
+        created_at="2026-12-13T10:00:00+00:00",
+        device_serial="DEVICE_A",
+        entries=[
+            models.SettingRollbackEntry(
+                namespace="global",
+                key="wifi_scan_always_enabled",
+                previous_present=True,
+                previous_value="1",
+                intended_value="0",
+                status="completed",
+            )
+        ],
+    )
+    bad_setting = bad_record.entries[0]
+    assert isinstance(bad_setting, models.SettingRollbackEntry)
+    bad_setting.status = "uncertain"
+    bad_setting.intended_value = None
+    with pytest.raises(ValidationError, match="intended_value is required"):
+        recovery.save_record_atomic(legacy_path, bad_record)
+    assert legacy_path.read_bytes() == last_valid_bytes
+
+
+@pytest.mark.parametrize(
+    "status",
+    ["pending", "completed", "failed", "uncertain", "conflict", "rolled_back"],
+)
+def test_r01_all_entry_statuses_roundtrip_serialize_and_reload(
+    tmp_path: Path, status: models.EntryStatus
+) -> None:
+    target = tmp_path / f"rollback_{status}.json"
+    record = models.RollbackRecord(
+        created_at="2026-12-13T10:00:00+00:00",
+        device_serial="DEVICE_A",
+        entries=[
+            models.SettingRollbackEntry(
+                namespace="global",
+                key="wifi_scan_always_enabled",
+                previous_present=True,
+                previous_value="1",
+                intended_value="0",
+                status=status,
+                error="note" if status in ("failed", "uncertain", "conflict") else None,
+            )
+        ],
+    )
+    recovery.save_record_atomic(target, record)
+    reloaded = recovery.load_recovery_record(target)
+    assert reloaded.entries[0].status == status
+
+
+def test_r02_rollback_preserves_user_edits_and_is_idempotent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    live_val: str | None = "2"  # Changed from A="1" -> B="0", then user set C="2"
+    writes: list[list[str]] = []
+
+    def fake_run_adb_result(
+        _adb: str, args: list[str], serial: str | None = None, timeout: float = 10.0
+    ) -> adb.AdbCommandResult:
+        if args == ["devices"]:
+            return adb.AdbCommandResult(0, "List of devices attached\nDEV1\tdevice\n", "")
+        if args[:3] == ["shell", "settings", "get"]:
+            if live_val is None:
+                return adb.AdbCommandResult(1, "", "SecurityException")
+            return adb.AdbCommandResult(0, f"{live_val}\n", "")
+        if args[:3] == ["shell", "settings", "put"]:
+            writes.append(args)
+            live_val_update = args[-1]
+            nonlocal_update(live_val_update)
+            return adb.AdbCommandResult(0, "", "")
+        return adb.AdbCommandResult(0, "", "")
+
+    def nonlocal_update(val: str) -> None:
+        nonlocal live_val
+        live_val = val
+
+    monkeypatch.setattr(adb, "run_adb_result", fake_run_adb_result)
+
+    def make_record_file(
+        name: str, *, unavailable: bool = False
+    ) -> tuple[Path, models.RollbackRecord]:
+        p = tmp_path / name
+        rec = models.RollbackRecord(
+            created_at="2026-12-13T10:00:00+00:00",
+            device_serial="DEV1",
+            entries=[
+                models.SettingRollbackEntry(
+                    namespace="global",
+                    key="wifi_scan_always_enabled",
+                    previous_present=True,
+                    previous_value="1",
+                    intended_value=None if unavailable else "0",
+                    intended_value_unavailable=unavailable,
+                    status="completed",
+                )
+            ],
+        )
+        recovery.save_record_atomic(p, rec)
+        return p, rec
+
+    # 1. Live == C ("2") -> conflict, zero writes, user value C preserved
+    p_conflict, rec_conflict = make_record_file("rb_conflict.json")
+    sum_conflict = recovery.execute_rollback_record("adb", rec_conflict, p_conflict)
+    assert writes == []
+    assert live_val == "2"
+    assert sum_conflict.skipped_conflict == 1
+    assert sum_conflict.is_complete is False
+    assert rec_conflict.entries[0].status == "conflict"
+
+    # 2. Live == A ("1") -> idempotent no-op, marked rolled_back with zero writes
+    live_val = "1"
+    p_noop, rec_noop = make_record_file("rb_noop.json")
+    sum_noop = recovery.execute_rollback_record("adb", rec_noop, p_noop)
+    assert writes == []
+    assert sum_noop.restored == 1
+    assert sum_noop.is_complete is True
+    assert rec_noop.entries[0].status == "rolled_back"
+
+    # 3. Live == B ("0") -> normal restoration back to A ("1")
+    live_val = "0"
+    p_restore, rec_restore = make_record_file("rb_restore.json")
+    sum_restore = recovery.execute_rollback_record("adb", rec_restore, p_restore)
+    assert len(writes) == 1
+    assert live_val == "1"
+    assert sum_restore.restored == 1
+    assert sum_restore.is_complete is True
+    assert rec_restore.entries[0].status == "rolled_back"
+
+    # 4. Unreadable or insufficient history -> uncertain, zero writes
+    writes.clear()
+    live_val = None
+    p_unk, rec_unk = make_record_file("rb_unk.json")
+    sum_unk = recovery.execute_rollback_record("adb", rec_unk, p_unk)
+    assert writes == []
+    assert sum_unk.skipped_uncertain == 1
+    assert rec_unk.entries[0].status == "uncertain"
+
+    live_val = "2"
+    p_hist, rec_hist = make_record_file("rb_hist.json", unavailable=True)
+    sum_hist = recovery.execute_rollback_record("adb", rec_hist, p_hist)
+    assert writes == []
+    assert sum_hist.skipped_uncertain == 1
+    assert rec_hist.entries[0].status == "uncertain"
+
+
+def test_r03_unexpected_post_write_state_stays_uncertain_and_reconciles_later(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    live_val = "2"  # Unexpected third state after write returns 0
+
+    def fake_run_adb_result(
+        _adb: str, args: list[str], serial: str | None = None, timeout: float = 10.0
+    ) -> adb.AdbCommandResult:
+        if args == ["devices"]:
+            return adb.AdbCommandResult(0, "List of devices attached\nDEV1\tdevice\n", "")
+        if args[:3] == ["shell", "settings", "get"]:
+            return adb.AdbCommandResult(0, f"{live_val}\n", "")
+        return adb.AdbCommandResult(0, "", "")
+
+    monkeypatch.setattr(adb, "run_adb_result", fake_run_adb_result)
+
+    journal = recovery.RecoveryJournal(tmp_path, "DEV1")
+    entry = journal.execute_entry(
+        "adb",
+        models.SettingRollbackEntry(
+            namespace="global",
+            key="wifi_scan_always_enabled",
+            previous_present=True,
+            previous_value="1",
+            intended_value="0",
+        ),
+        ["shell", "settings", "put", "global", "wifi_scan_always_enabled", "0"],
+        timeout=10.0,
+    )
+    assert entry.status == "uncertain"
+    assert journal.path is not None
+
+    # Survives reload as uncertain (not failed)
+    reloaded = recovery.load_recovery_record(journal.path)
+    assert reloaded.entries[0].status == "uncertain"
+
+    # Reconcile when live matches original A ("1") -> failed
+    live_val = "1"
+    rec_orig = recovery.reconcile_record("adb", "DEV1", reloaded, journal.path)
+    assert rec_orig.entries[0].status == "failed"
+
+    # Separate case: third state on write, then later live matches intended B ("0") -> completed -> rollback restores A
+    journal2 = recovery.RecoveryJournal(tmp_path / "j2", "DEV1")
+    live_val = "2"
+    entry2 = journal2.execute_entry(
+        "adb",
+        models.SettingRollbackEntry(
+            namespace="global",
+            key="ble_scan_always_enabled",
+            previous_present=True,
+            previous_value="1",
+            intended_value="0",
+        ),
+        ["shell", "settings", "put", "global", "ble_scan_always_enabled", "0"],
+        timeout=10.0,
+    )
+    assert entry2.status == "uncertain"
+    assert journal2.path is not None
+
+    live_val = "0"
+    reloaded2 = recovery.load_recovery_record(journal2.path)
+    rec_intended = recovery.reconcile_record("adb", "DEV1", reloaded2, journal2.path)
+    assert rec_intended.entries[0].status == "completed"
+
+
+def test_r04_dumpsys_override_parsing_and_restore_commands(monkeypatch: pytest.MonkeyPatch) -> None:
+    dumpsys_sample = (
+        "Packages:\n"
+        "  Package [com.example.app] (abc123):\n"
+        "    User 0: ceDataInode=1 installed=true hidden=false stopped=false enabled=0\n"
+        "    User 10: ceDataInode=2 installed=true hidden=false stopped=false enabled=1\n"
+        "    User 11: ceDataInode=0 installed=false hidden=false stopped=false enabled=0\n"
+        "Hidden system packages:\n"
+        "  Package [com.example.app] (def456):\n"
+        "    User 0: ceDataInode=0 installed=true enabled=3\n"
+    )
+
+    def fake_run_adb_result(
+        _adb: str, args: list[str], serial: str | None = None, timeout: float = 10.0
+    ) -> adb.AdbCommandResult:
+        if args == ["shell", "dumpsys", "package", "com.example.app"]:
+            return adb.AdbCommandResult(0, dumpsys_sample, "")
+        return adb.AdbCommandResult(1, "", "Permission denial")
+
+    monkeypatch.setattr(adb, "run_adb_result", fake_run_adb_result)
+
+    assert adb.read_package_enabled_override(
+        "adb", "DEV1", "0", "com.example.app"
+    ) == adb.ReadState(status="value", value="default")
+    assert adb.read_package_enabled_override(
+        "adb", "DEV1", "10", "com.example.app"
+    ) == adb.ReadState(status="value", value="enabled")
+    assert adb.read_package_enabled_override(
+        "adb", "DEV1", "11", "com.example.app"
+    ) == adb.ReadState(status="absent", value=None)
+    assert (
+        adb.read_package_enabled_override("adb", "DEV1", "0", "com.example.unsupported").status
+        == "unknown"
+    )
+
+    default_disable = models.DisableUserRollbackEntry(
+        package="com.example.app",
+        profile="u0",
+        previous_enabled_override="default",
+    )
+    assert adb.build_rollback_adb_commands(default_disable) == [
+        ["shell", "pm", "default-state", "--user", "0", "com.example.app"]
+    ]
+
+    explicit_disable = models.DisableUserRollbackEntry(
+        package="com.example.app",
+        profile="u10",
+        previous_enabled_override="enabled",
+    )
+    assert adb.build_rollback_adb_commands(explicit_disable) == [
+        ["shell", "pm", "enable", "--user", "10", "com.example.app"]
+    ]
+
+    default_uninstall = models.UninstallUserRollbackEntry(
+        package="com.example.app",
+        profile="u0",
+        previous_state="enabled",
+        previous_enabled_override="default",
+    )
+    assert adb.build_rollback_adb_commands(default_uninstall) == [
+        ["shell", "pm", "install-existing", "--user", "0", "com.example.app"],
+        ["shell", "pm", "default-state", "--user", "0", "com.example.app"],
+    ]
+
+    explicit_uninstall = models.UninstallUserRollbackEntry(
+        package="com.example.app",
+        profile="u10",
+        previous_state="enabled",
+        previous_enabled_override="enabled",
+    )
+    assert adb.build_rollback_adb_commands(explicit_uninstall) == [
+        ["shell", "pm", "install-existing", "--user", "10", "com.example.app"],
+        ["shell", "pm", "enable", "--user", "10", "com.example.app"],
+    ]

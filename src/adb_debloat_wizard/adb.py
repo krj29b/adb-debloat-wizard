@@ -59,6 +59,17 @@ STANDBY_BUCKET_CODES: dict[str, StandbyBucket] = {
 }
 VALID_STANDBY_BUCKETS: frozenset[str] = frozenset(STANDBY_BUCKET_CODES.values())
 
+type PackageEnabledState = Literal[
+    "default", "enabled", "disabled", "disabled_user", "disabled_until_used"
+]
+PACKAGE_ENABLED_STATE_CODES: dict[str, PackageEnabledState] = {
+    "0": "default",
+    "1": "enabled",
+    "2": "disabled",
+    "3": "disabled_user",
+    "4": "disabled_until_used",
+}
+
 
 class AdbTimeoutError(RuntimeError):
     """Raised when an ADB subprocess exceeds its operation timeout."""
@@ -593,12 +604,82 @@ def is_system_package(adb: str, serial: str, uid: str, package: str) -> ReadStat
     return ReadState(status="value", value=found)
 
 
+def _extract_active_package_section(dumpsys_text: str, package: str) -> list[str]:
+    header = f"Package [{package}]"
+    lines = dumpsys_text.replace("\r", "").splitlines()
+    start_idx: int | None = None
+    for idx, line in enumerate(lines):
+        stripped = line.strip()
+        if stripped.startswith("Hidden system packages:"):
+            break
+        if stripped.startswith(header):
+            start_idx = idx + 1
+            break
+    if start_idx is None:
+        return []
+    section: list[str] = []
+    for line in lines[start_idx:]:
+        stripped = line.strip()
+        if stripped.startswith("Hidden system packages:") or stripped.startswith("Package ["):
+            break
+        section.append(line)
+    return section
+
+
+def _parse_package_enabled_override(
+    dumpsys_text: str, package: str, uid: str
+) -> ReadState[PackageEnabledState]:
+    section = _extract_active_package_section(dumpsys_text, package)
+    if not section:
+        return ReadState(status="unknown", error=f"Package section not found in dumpsys: {package}")
+
+    user_re = re.compile(rf"^\s*User\s+{re.escape(uid)}:\s+(?P<attrs>.*)$")
+    attrs: str | None = None
+    for line in section:
+        match = user_re.match(line)
+        if match:
+            attrs = match.group("attrs")
+            break
+    if attrs is None:
+        return ReadState(status="unknown", error=f"User {uid} block not found in dumpsys")
+    if re.search(r"\binstalled=false\b", attrs):
+        return ReadState(status="absent", value=None)
+
+    enabled_match = re.search(r"\benabled=(\d+)\b", attrs)
+    if not enabled_match:
+        return ReadState(status="unknown", error=f"enabled= flag missing for user {uid}")
+    code = enabled_match.group(1)
+    mapped = PACKAGE_ENABLED_STATE_CODES.get(code)
+    if mapped is None:
+        return ReadState(status="unknown", error=f"Unrecognized enabled code: {code}")
+    return ReadState(status="value", value=mapped)
+
+
+def read_package_enabled_override(
+    adb: str, serial: str, uid: str, package: str
+) -> ReadState[PackageEnabledState]:
+    """Read exact per-user enabled override from dumpsys package when supported."""
+    res = run_adb_result(
+        adb,
+        ["shell", "dumpsys", "package", package],
+        serial=serial,
+        timeout=ADB_TIMEOUT_PACKAGE,
+    )
+    failure = _adb_read_failure(res, "Empty output from dumpsys package")
+    if failure is not None:
+        return ReadState(status="unknown", error=failure)
+    if _looks_like_adb_error(res.stdout):
+        return ReadState(status="unknown", error=res.stdout.strip())
+    return _parse_package_enabled_override(res.stdout, package, uid)
+
+
 def build_rollback_adb_args(entry: RollbackEntry) -> list[str]:
     """Build the primary ADB restore command using explicit discriminated-union dispatch."""
     match entry:
         case DisableUserRollbackEntry():
             uid = entry.profile.removeprefix("u")
-            return ["shell", "pm", "enable", "--user", uid, entry.package]
+            cmd = "default-state" if entry.previous_enabled_override == "default" else "enable"
+            return ["shell", "pm", cmd, "--user", uid, entry.package]
         case UninstallUserRollbackEntry():
             uid = entry.profile.removeprefix("u")
             return ["shell", "pm", "install-existing", "--user", uid, entry.package]
@@ -637,12 +718,16 @@ def build_rollback_adb_args(entry: RollbackEntry) -> list[str]:
 
 def build_rollback_adb_commands(entry: RollbackEntry) -> list[list[str]]:
     """Build full ordered restore command sequence for an entry."""
-    if isinstance(entry, UninstallUserRollbackEntry) and entry.previous_state == "disabled":
+    if isinstance(entry, UninstallUserRollbackEntry):
         uid = entry.profile.removeprefix("u")
-        return [
-            ["shell", "pm", "install-existing", "--user", uid, entry.package],
-            ["shell", "pm", "disable-user", "--user", uid, entry.package],
-        ]
+        install_cmd = ["shell", "pm", "install-existing", "--user", uid, entry.package]
+        if entry.previous_state == "disabled":
+            return [install_cmd, ["shell", "pm", "disable-user", "--user", uid, entry.package]]
+        if entry.previous_enabled_override == "default":
+            return [install_cmd, ["shell", "pm", "default-state", "--user", uid, entry.package]]
+        if entry.previous_enabled_override == "enabled":
+            return [install_cmd, ["shell", "pm", "enable", "--user", uid, entry.package]]
+        return [install_cmd]
     return [build_rollback_adb_args(entry)]
 
 

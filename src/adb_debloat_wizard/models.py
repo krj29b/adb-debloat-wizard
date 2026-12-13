@@ -26,7 +26,8 @@ type StandbyBucket = Literal[
     "restricted",
 ]
 type SettingNamespace = Literal["global", "secure", "system"]
-type EntryStatus = Literal["pending", "completed", "failed", "uncertain", "rolled_back"]
+type EntryStatus = Literal["pending", "completed", "failed", "uncertain", "rolled_back", "conflict"]
+type PackageEnabledOverride = Literal["default", "enabled", "unknown"]
 
 
 class CliAgentConfig(BaseModel):
@@ -307,6 +308,7 @@ class DisableUserRollbackEntry(_RollbackEntryBase):
     package: str = Field(..., pattern=PACKAGE_PATTERN)
     profile: str = Field(..., pattern=PROFILE_PATTERN)
     previous_state: Literal["enabled"] = "enabled"
+    previous_enabled_override: PackageEnabledOverride = "unknown"
     intended_state: Literal["disabled"] = "disabled"
 
 
@@ -315,6 +317,7 @@ class UninstallUserRollbackEntry(_RollbackEntryBase):
     package: str = Field(..., pattern=PACKAGE_PATTERN)
     profile: str = Field(..., pattern=PROFILE_PATTERN)
     previous_state: Literal["enabled", "disabled"] = "enabled"
+    previous_enabled_override: PackageEnabledOverride = "unknown"
     intended_state: Literal["uninstalled"] = "uninstalled"
 
 
@@ -335,6 +338,26 @@ class StandbyBucketRollbackEntry(_RollbackEntryBase):
     intended_bucket: StandbyBucket = "restricted"
 
 
+def _validate_previous_setting_fields(entry: SettingRollbackEntry) -> None:
+    if entry.previous_present and entry.previous_value is None:
+        raise ValueError("previous_value must be provided when previous_present is True")
+    if not entry.previous_present and entry.previous_value is not None:
+        raise ValueError("previous_value must be None when previous_present is False")
+
+
+def _validate_intended_setting_fields(entry: SettingRollbackEntry) -> None:
+    if entry.intended_value_unavailable and entry.intended_value is not None:
+        raise ValueError("intended_value must be None when intended_value_unavailable is True")
+    if entry.intended_value_unavailable and entry.status == "pending":
+        raise ValueError("pending setting entries must provide intended_value")
+    if (
+        entry.status in ("pending", "uncertain")
+        and entry.intended_value is None
+        and not entry.intended_value_unavailable
+    ):
+        raise ValueError("intended_value is required for pending or uncertain setting entries")
+
+
 class SettingRollbackEntry(_RollbackEntryBase):
     action: Literal["setting_put"] = "setting_put"
     namespace: SettingNamespace
@@ -342,15 +365,12 @@ class SettingRollbackEntry(_RollbackEntryBase):
     previous_present: bool
     previous_value: str | None = None
     intended_value: str | None = None
+    intended_value_unavailable: bool = False
 
     @model_validator(mode="after")
     def validate_setting_state(self) -> SettingRollbackEntry:
-        if self.previous_present and self.previous_value is None:
-            raise ValueError("previous_value must be provided when previous_present is True")
-        if not self.previous_present and self.previous_value is not None:
-            raise ValueError("previous_value must be None when previous_present is False")
-        if self.status in ("pending", "uncertain") and self.intended_value is None:
-            raise ValueError("intended_value is required for pending or uncertain setting entries")
+        _validate_previous_setting_fields(self)
+        _validate_intended_setting_fields(self)
         return self
 
 

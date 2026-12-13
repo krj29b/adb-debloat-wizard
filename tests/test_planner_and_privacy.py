@@ -294,7 +294,9 @@ def test_agent_env_filtering_strips_unrelated_secrets(
     audit_dir = _make_multi_profile_dump(tmp_path)
     helper = tmp_path / "fake_agent.py"
     helper.write_text(
-        "import json, os, sys\n"
+        "import json\n"
+        "import os\n"
+        "import sys\n"
         "from pathlib import Path\n"
         "env_dump = Path(sys.argv[1])\n"
         "env_dump.write_text(json.dumps(dict(os.environ)), encoding='utf-8')\n"

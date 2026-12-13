@@ -1,4 +1,4 @@
-"""Interactive CLI entrypoint, report rendering, safe execution, and rollback."""
+"""Interactive CLI entrypoint, prompt orchestration, and command routing."""
 
 from __future__ import annotations
 
@@ -12,25 +12,14 @@ import questionary
 import yaml
 from pydantic import ValidationError
 from rich.panel import Panel
-from rich.table import Table
 
 from adb_debloat_wizard.adb import (
-    ADB_TIMEOUT_PACKAGE,
-    ADB_TIMEOUT_QUICK,
-    APPOPS_RESTRICT_OPS,
     HARDENING_OPTIONS,
     DeviceTargetError,
     HardeningOption,
-    build_rollback_adb_commands,
     dump_android_state,
     find_adb,
-    is_system_package,
-    read_appop_mode,
-    read_package_state,
-    read_setting_state,
-    read_standby_bucket,
     require_adb_device,
-    run_adb,
     wait_for_adb_device,
 )
 from adb_debloat_wizard.agent import (
@@ -42,75 +31,51 @@ from adb_debloat_wizard.agent import (
 from adb_debloat_wizard.i18n import console, detect_initial_language, set_language, t
 from adb_debloat_wizard.models import (
     ApiAgentConfig,
-    AppOpsRollbackEntry,
     AuditReport,
-    DisableUserRollbackEntry,
     PackageFinding,
     RollbackEntry,
-    RollbackRecord,
     SafePackageFinding,
-    SettingRollbackEntry,
-    StandbyBucketRollbackEntry,
-    UninstallUserRollbackEntry,
     WrapperConfig,
+)
+from adb_debloat_wizard.operations import (
+    DisableWorkflowResult,
+    apply_disable_packages,
+    apply_hardening_options,
+    apply_restrict_packages,
+    apply_uninstall_fallback,
+    filter_reversible_uninstalls,
+    reboot_device,
 )
 from adb_debloat_wizard.planner import (
     build_action_plan,
     is_potentially_critical,
     verify_imported_dump_for_writes,
 )
+from adb_debloat_wizard.presentation import (
+    print_disable_results,
+    print_hardening_results,
+    print_planned_disable,
+    print_planned_hardening,
+    print_planned_restrict,
+    print_provider_preview,
+    print_report_tables,
+    print_restrict_results,
+    print_rollback_dry_run,
+    print_rollback_outcomes,
+    print_rollback_panel,
+    print_uninstall_results,
+    render_markdown,
+)
 from adb_debloat_wizard.recovery import (
     DEFAULT_RECOVERY_DIR,
-    RecoveryJournal,
-    RollbackSummary,
+    EXIT_ERROR,
+    EXIT_OK,
     discover_latest_recovery_file,
     execute_rollback_record,
     load_recovery_record,
-    summarize_record_actions,
 )
 
-__all__ = ["is_potentially_critical", "main", "parse_args"]
-
-
-def render_markdown(report: AuditReport) -> str:
-    def table(items: Sequence[PackageFinding | SafePackageFinding]) -> str:
-        if not items:
-            return t("report.empty")
-        rows = [
-            f"| {t('report.col_package')} | {t('report.col_profile')} | {t('report.col_reason')} | {t('report.col_risk')} |",
-            "|---|---|---|---|",
-        ]
-        rows += [f"| `{i.package}` | `{i.profile}` | {i.reason} | {i.risk} |" for i in items]
-        return "\n".join(rows)
-
-    adb_cmds = "\n".join(
-        f"adb shell pm disable-user --user {i.profile.removeprefix('u')} {i.package}"
-        for i in report.safe_to_disable
-    )
-
-    return (
-        f"## {t('report.section1')}\n\n{table(report.safe_to_disable)}\n\n"
-        f"## {t('report.section2')}\n\n{table(report.move_to_shelter)}\n\n"
-        f"## {t('report.section3')}\n\n{table(report.manual_review)}\n\n"
-        f"## {t('report.adb_commands')}\n\n```bash\n{adb_cmds}\n```\n"
-    )
-
-
-def print_report_tables(report: AuditReport) -> None:
-    sections = [
-        (t("report.section1"), report.safe_to_disable, "green"),
-        (t("report.section2"), report.move_to_shelter, "yellow"),
-        (t("report.section3"), report.manual_review, "red"),
-    ]
-    for title, items, color in sections:
-        tbl = Table(title=title, border_style=color, show_lines=False)
-        tbl.add_column(t("report.col_package"), style="bold")
-        tbl.add_column(t("report.col_profile"), style="cyan")
-        tbl.add_column(t("report.col_reason"))
-        tbl.add_column(t("report.col_risk"))
-        for item in items:
-            tbl.add_row(item.package, item.profile, item.reason, item.risk)
-        console.print(tbl)
+__all__ = ["is_potentially_critical", "main", "parse_args", "render_markdown"]
 
 
 def select_packages_to_disable(
@@ -155,121 +120,33 @@ def select_packages_to_disable(
     return selected or []
 
 
-def _filter_reversible_uninstalls(
-    adb_bin: str, active_serial: str, failed_items: Sequence[SafePackageFinding]
-) -> list[SafePackageFinding]:
-    reversible: list[SafePackageFinding] = []
-    for item in failed_items:
-        uid = item.profile.removeprefix("u")
-        sys_check = is_system_package(adb_bin, active_serial, uid, item.package)
-        if sys_check.status == "value" and sys_check.value is True:
-            reversible.append(item)
-        else:
-            console.print(
-                t("step6.uninstall_irreversible", profile=item.profile, package=item.package)
-            )
-    return reversible
-
-
-def _uninstall_fallback(
-    adb_bin: str,
-    active_serial: str,
-    failed_items: Sequence[SafePackageFinding],
-    journal: RecoveryJournal,
-) -> None:
-    reversible = _filter_reversible_uninstalls(adb_bin, active_serial, failed_items)
-    if not reversible:
-        return
-    if not questionary.confirm(
-        t("step6.confirm_uninstall_fallback", count=len(reversible)), default=False
-    ).ask():
-        return
-
-    for item in reversible:
-        uid = item.profile.removeprefix("u")
-        entry = journal.execute_entry(
-            adb_bin,
-            UninstallUserRollbackEntry(
-                package=item.package,
-                profile=item.profile,
-                previous_state="enabled",
-            ),
-            ["shell", "pm", "uninstall", "-k", "--user", uid, item.package],
-            timeout=ADB_TIMEOUT_PACKAGE,
-        )
-        if entry.status == "completed":
-            console.print(
-                t(
-                    "step6.uninstall_ok",
-                    profile=item.profile,
-                    package=item.package,
-                    output="uninstalled",
-                )
-            )
-        else:
-            console.print(
-                t(
-                    "step6.error",
-                    profile=item.profile,
-                    package=item.package,
-                    error=entry.error or entry.status,
-                )
-            )
-
-
 def _resolve_target_serial(adb_bin: str, serial: str | None) -> str:
     if serial:
         return require_adb_device(adb_bin, serial)
     return wait_for_adb_device(adb_bin)
 
 
-def _print_planned_disable(items: Sequence[SafePackageFinding]) -> None:
-    for item in items:
-        uid = item.profile.removeprefix("u")
-        console.print(
-            f"  adb shell pm disable-user --user {uid} {item.package}",
-            soft_wrap=True,
-        )
-
-
-def _disable_single_package(
+def _handle_uninstall_fallback(
     adb_bin: str,
     active_serial: str,
-    item: SafePackageFinding,
-    journal: RecoveryJournal,
-) -> SafePackageFinding | None:
-    uid = item.profile.removeprefix("u")
-    live_state = read_package_state(adb_bin, active_serial, uid, item.package)
-    if live_state.status != "value" or live_state.value != "enabled":
-        console.print(
-            t(
-                "step6.skipped_state",
-                profile=item.profile,
-                package=item.package,
-                state=live_state.value or live_state.status,
-            )
-        )
-        return None
-
-    entry = journal.execute_entry(
-        adb_bin,
-        DisableUserRollbackEntry(package=item.package, profile=item.profile),
-        ["shell", "pm", "disable-user", "--user", uid, item.package],
-        timeout=ADB_TIMEOUT_PACKAGE,
+    disable_res: DisableWorkflowResult,
+) -> None:
+    if not disable_res.failed_items:
+        return
+    reversible, skipped_results = filter_reversible_uninstalls(
+        adb_bin, active_serial, disable_res.failed_items
     )
-    if entry.status == "completed":
-        console.print(t("step6.ok", profile=item.profile, package=item.package, output="disabled"))
-        return None
-
-    console.print(
-        t(
-            "step6.error",
-            profile=item.profile,
-            package=item.package,
-            error=entry.error or entry.status,
+    print_uninstall_results(skipped_results)
+    if (
+        reversible
+        and questionary.confirm(
+            t("step6.confirm_uninstall_fallback", count=len(reversible)), default=False
+        ).ask()
+    ):
+        uninstall_res = apply_uninstall_fallback(
+            adb_bin, active_serial, reversible, disable_res.journal
         )
-    )
-    return item if entry.status == "failed" else None
+        print_uninstall_results(uninstall_res.results)
 
 
 def execute_disable(
@@ -288,13 +165,13 @@ def execute_disable(
 
     if dry_run:
         console.print(t("step6.dry_run"))
-        _print_planned_disable(items)
+        print_planned_disable(items)
         return None
 
     adb_bin = adb or find_adb()
     active_serial = _resolve_target_serial(adb_bin, serial)
     console.print(t("step6.target_device", serial=active_serial))
-    _print_planned_disable(items)
+    print_planned_disable(items)
 
     if not questionary.confirm(
         t("step6.confirm_disable", count=len(items), serial=active_serial),
@@ -303,21 +180,16 @@ def execute_disable(
         console.print(t("step6.cancelled"))
         return None
 
-    journal = RecoveryJournal(recovery_dir or out_dir, active_serial)
-    failed_items = [
-        failed
-        for item in items
-        if (failed := _disable_single_package(adb_bin, active_serial, item, journal)) is not None
-    ]
+    disable_res = apply_disable_packages(adb_bin, active_serial, items, recovery_dir or out_dir)
+    print_disable_results(disable_res)
+    _handle_uninstall_fallback(adb_bin, active_serial, disable_res)
 
-    _uninstall_fallback(adb_bin, active_serial, failed_items, journal)
-
-    if journal.path is not None:
-        console.print(t("step6.rollback_saved", path=journal.path))
+    if disable_res.recovery_path is not None:
+        console.print(t("step6.rollback_saved", path=disable_res.recovery_path))
         if questionary.confirm(t("step6.confirm_reboot"), default=False).ask():
-            run_adb(adb_bin, ["reboot"], serial=active_serial, timeout=ADB_TIMEOUT_QUICK)
+            reboot_device(adb_bin, active_serial)
             console.print(t("step6.reboot_sent"))
-    return journal.path
+    return disable_res.recovery_path
 
 
 def select_packages_to_restrict(
@@ -345,149 +217,6 @@ def select_packages_to_restrict(
     return selected or []
 
 
-def _apply_appop_restrict(
-    adb_bin: str,
-    active_serial: str,
-    item: PackageFinding,
-    op: str,
-    journal: RecoveryJournal,
-) -> RollbackEntry | None:
-    uid = item.profile.removeprefix("u")
-    prev_state = read_appop_mode(adb_bin, active_serial, uid, item.package, op)
-    if prev_state.status != "value" or prev_state.value is None:
-        console.print(
-            t(
-                "restrict.skipped_unknown",
-                profile=item.profile,
-                package=item.package,
-                action=op,
-                error=prev_state.error or "unknown",
-            )
-        )
-        return None
-
-    entry = journal.execute_entry(
-        adb_bin,
-        AppOpsRollbackEntry(
-            package=item.package,
-            profile=item.profile,
-            op=op,
-            previous_mode=prev_state.value,
-            intended_mode="ignore",
-        ),
-        ["shell", "cmd", "appops", "set", "--user", uid, item.package, op, "ignore"],
-        timeout=ADB_TIMEOUT_QUICK,
-    )
-    if entry.status == "completed":
-        console.print(t("restrict.ok", profile=item.profile, package=item.package, action=op))
-    else:
-        console.print(
-            t(
-                "restrict.error",
-                profile=item.profile,
-                package=item.package,
-                error=entry.error or entry.status,
-            )
-        )
-    return entry
-
-
-def _apply_standby_restrict(
-    adb_bin: str,
-    active_serial: str,
-    item: PackageFinding,
-    journal: RecoveryJournal,
-) -> RollbackEntry | None:
-    uid = item.profile.removeprefix("u")
-    bucket_state = read_standby_bucket(adb_bin, active_serial, uid, item.package)
-    if bucket_state.status != "value" or bucket_state.value is None:
-        console.print(
-            t(
-                "restrict.skipped_unknown",
-                profile=item.profile,
-                package=item.package,
-                action="standby_bucket",
-                error=bucket_state.error or "unknown",
-            )
-        )
-        return None
-
-    bucket_entry = journal.execute_entry(
-        adb_bin,
-        StandbyBucketRollbackEntry(
-            package=item.package,
-            profile=item.profile,
-            previous_bucket=bucket_state.value,
-            intended_bucket="restricted",
-        ),
-        ["shell", "am", "set-standby-bucket", "--user", uid, item.package, "restricted"],
-        timeout=ADB_TIMEOUT_QUICK,
-    )
-    if bucket_entry.status == "completed":
-        console.print(
-            t(
-                "restrict.ok",
-                profile=item.profile,
-                package=item.package,
-                action="standby=restricted",
-            )
-        )
-    else:
-        console.print(
-            t(
-                "restrict.error",
-                profile=item.profile,
-                package=item.package,
-                error=bucket_entry.error or bucket_entry.status,
-            )
-        )
-    return bucket_entry
-
-
-def _apply_restrict_item(
-    adb_bin: str,
-    active_serial: str,
-    item: PackageFinding,
-    journal: RecoveryJournal,
-) -> list[RollbackEntry]:
-    uid = item.profile.removeprefix("u")
-    live_state = read_package_state(adb_bin, active_serial, uid, item.package)
-    if live_state.status != "value" or live_state.value != "enabled":
-        console.print(
-            t(
-                "step6.skipped_state",
-                profile=item.profile,
-                package=item.package,
-                state=live_state.value or live_state.status,
-            )
-        )
-        return []
-
-    recorded: list[RollbackEntry] = []
-    for op in APPOPS_RESTRICT_OPS:
-        if (
-            op_entry := _apply_appop_restrict(adb_bin, active_serial, item, op, journal)
-        ) is not None:
-            recorded.append(op_entry)
-    if (bucket_entry := _apply_standby_restrict(adb_bin, active_serial, item, journal)) is not None:
-        recorded.append(bucket_entry)
-    return recorded
-
-
-def _print_planned_restrict(items: Sequence[PackageFinding]) -> None:
-    for item in items:
-        uid = item.profile.removeprefix("u")
-        for op in APPOPS_RESTRICT_OPS:
-            console.print(
-                f"  adb shell cmd appops set --user {uid} {item.package} {op} ignore",
-                soft_wrap=True,
-            )
-        console.print(
-            f"  adb shell am set-standby-bucket --user {uid} {item.package} restricted",
-            soft_wrap=True,
-        )
-
-
 def execute_restrict(
     adb: str | None,
     serial: str | None,
@@ -501,13 +230,13 @@ def execute_restrict(
 
     if dry_run:
         console.print(t("restrict.dry_run"))
-        _print_planned_restrict(items)
+        print_planned_restrict(items)
         return []
 
     adb_bin = adb or find_adb()
     active_serial = _resolve_target_serial(adb_bin, serial)
     console.print(t("step6.target_device", serial=active_serial))
-    _print_planned_restrict(items)
+    print_planned_restrict(items)
 
     if not questionary.confirm(
         t("restrict.confirm", count=len(items), serial=active_serial), default=False
@@ -515,69 +244,11 @@ def execute_restrict(
         console.print(t("restrict.cancelled"))
         return []
 
-    journal = RecoveryJournal(recovery_dir or out_dir, active_serial)
-    recorded: list[RollbackEntry] = []
-    for item in items:
-        recorded.extend(_apply_restrict_item(adb_bin, active_serial, item, journal))
-
-    if journal.path is not None:
-        console.print(t("step6.rollback_saved", path=journal.path))
-    return recorded
-
-
-def _entry_label(entry: RollbackEntry) -> tuple[str, str]:
-    if isinstance(entry, SettingRollbackEntry):
-        return entry.namespace, entry.key
-    return entry.profile, entry.package
-
-
-def _print_rollback_dry_run(record: RollbackRecord) -> None:
-    for entry in reversed(record.entries):
-        if entry.status in ("failed", "rolled_back"):
-            continue
-        for cmd in build_rollback_adb_commands(entry):
-            console.print(f"  adb -s {record.device_serial} {' '.join(cmd)}", soft_wrap=True)
-
-
-def _print_rollback_outcomes(summary: RollbackSummary) -> None:
-    for outcome in summary.outcomes:
-        profile_or_ns, pkg_or_key = _entry_label(outcome.entry)
-        if outcome.outcome == "restored":
-            console.print(
-                t(
-                    "rollback.restored",
-                    profile=profile_or_ns,
-                    package=pkg_or_key,
-                    output=outcome.detail,
-                )
-            )
-        elif outcome.outcome == "skipped_unapplied":
-            console.print(
-                t(
-                    "rollback.skipped_unapplied",
-                    profile=profile_or_ns,
-                    package=pkg_or_key,
-                    status=outcome.detail,
-                )
-            )
-        elif outcome.outcome == "skipped_uncertain":
-            console.print(
-                t(
-                    "rollback.skipped_uncertain",
-                    profile=profile_or_ns,
-                    package=pkg_or_key,
-                    detail=outcome.detail,
-                )
-            )
-        else:
-            console.print(
-                t(
-                    "rollback.error",
-                    profile=profile_or_ns,
-                    package=pkg_or_key,
-                    error=outcome.detail,
-                )
-            )
+    result = apply_restrict_packages(adb_bin, active_serial, items, recovery_dir or out_dir)
+    print_restrict_results(result)
+    if result.recovery_path is not None:
+        console.print(t("step6.rollback_saved", path=result.recovery_path))
+    return result.entries
 
 
 def run_rollback(
@@ -589,32 +260,18 @@ def run_rollback(
         rollback_path = discover_latest_recovery_file(recovery_dir)
         if rollback_path is None:
             console.print(t("errors.no_rollback_file"))
-            sys.exit(1)
+            sys.exit(EXIT_ERROR)
 
     try:
         record = load_recovery_record(rollback_path)
     except (OSError, ValueError, ValidationError) as exc:
         console.print(t("errors.invalid_rollback_file", path=rollback_path, error=exc))
-        sys.exit(1)
+        sys.exit(EXIT_ERROR)
 
-    action_counts = summarize_record_actions(record)
-    action_summary = ", ".join(f"{k}={v}" for k, v in sorted(action_counts.items())) or "none"
-    console.print(
-        Panel.fit(
-            t(
-                "rollback.panel",
-                path=rollback_path,
-                serial=record.device_serial,
-                tx_id=record.transaction_id,
-                date=record.created_at,
-                count=len(record.entries),
-                actions=action_summary,
-            )
-        )
-    )
+    print_rollback_panel(rollback_path, record)
 
     if dry_run:
-        _print_rollback_dry_run(record)
+        print_rollback_dry_run(record)
         return
 
     if not questionary.confirm(
@@ -629,9 +286,11 @@ def run_rollback(
         summary = execute_rollback_record(adb, record, rollback_path)
     except DeviceTargetError as exc:
         console.print(f"[bold red]{exc}[/bold red]")
-        sys.exit(1)
+        sys.exit(EXIT_ERROR)
 
-    _print_rollback_outcomes(summary)
+    print_rollback_outcomes(summary)
+    if summary.exit_code != EXIT_OK:
+        sys.exit(summary.exit_code)
 
 
 def select_hardening_options() -> list[HardeningOption]:
@@ -647,60 +306,6 @@ def select_hardening_options() -> list[HardeningOption]:
     return selected or []
 
 
-def _apply_hardening_option(
-    adb_bin: str,
-    option: HardeningOption,
-    journal: RecoveryJournal,
-) -> list[RollbackEntry]:
-    entries: list[RollbackEntry] = []
-    for namespace, key, value in option.settings:
-        prev = read_setting_state(adb_bin, journal.device_serial, namespace, key)
-        if prev.status == "unknown":
-            console.print(
-                t(
-                    "harden.skipped_unknown",
-                    namespace=namespace,
-                    key=key,
-                    error=prev.error or "unknown",
-                )
-            )
-            continue
-
-        prev_present = prev.status == "value"
-        prev_value = prev.value if prev_present else None
-        entry = journal.execute_entry(
-            adb_bin,
-            SettingRollbackEntry(
-                namespace=namespace,
-                key=key,
-                previous_present=prev_present,
-                previous_value=prev_value,
-                intended_value=value,
-            ),
-            ["shell", "settings", "put", namespace, key, value],
-            timeout=ADB_TIMEOUT_QUICK,
-        )
-        entries.append(entry)
-        if entry.status == "completed":
-            console.print(t("harden.ok", namespace=namespace, key=key, value=value))
-        else:
-            console.print(
-                t(
-                    "harden.error",
-                    namespace=namespace,
-                    key=key,
-                    error=entry.error or entry.status,
-                )
-            )
-    return entries
-
-
-def _print_planned_hardening(options: Sequence[HardeningOption]) -> None:
-    for opt in options:
-        for namespace, key, value in opt.settings:
-            console.print(f"  adb shell settings put {namespace} {key} {value}", soft_wrap=True)
-
-
 def execute_hardening(
     adb: str | None,
     serial: str | None,
@@ -714,13 +319,13 @@ def execute_hardening(
 
     if dry_run:
         console.print(t("harden.dry_run"))
-        _print_planned_hardening(options)
+        print_planned_hardening(options)
         return []
 
     adb_bin = adb or find_adb()
     active_serial = _resolve_target_serial(adb_bin, serial)
     console.print(t("step6.target_device", serial=active_serial))
-    _print_planned_hardening(options)
+    print_planned_hardening(options)
 
     if not questionary.confirm(
         t("harden.confirm", count=len(options), serial=active_serial), default=False
@@ -728,14 +333,11 @@ def execute_hardening(
         console.print(t("harden.cancelled"))
         return []
 
-    journal = RecoveryJournal(recovery_dir or out_dir, active_serial)
-    recorded: list[RollbackEntry] = []
-    for opt in options:
-        recorded.extend(_apply_hardening_option(adb_bin, opt, journal))
-
-    if journal.path is not None:
-        console.print(t("step6.rollback_saved", path=journal.path))
-    return recorded
+    result = apply_hardening_options(adb_bin, active_serial, options, recovery_dir or out_dir)
+    print_hardening_results(result)
+    if result.recovery_path is not None:
+        console.print(t("step6.rollback_saved", path=result.recovery_path))
+    return result.entries
 
 
 def parse_args() -> argparse.Namespace:
@@ -807,22 +409,7 @@ def _confirm_provider_transmission(
         exclude_categories=exclude_categories,
         redact_fields=redact_fields,
     )
-    console.print(
-        Panel.fit(
-            t(
-                "step34.preview_panel",
-                agent=provider.name,
-                kind=provider.kind,
-                destination=provider.destination,
-                model=provider.model or "configured",
-                categories=", ".join(preview.categories) or "none",
-                files=len(preview.files),
-                bytes=preview.total_bytes,
-                excluded=", ".join(preview.excluded_categories) or "none",
-                redacted=", ".join(preview.redacted_fields) or "none",
-            )
-        )
-    )
+    print_provider_preview(provider, preview)
     if not questionary.confirm(t("step34.confirm_send", agent=agent_name), default=False).ask():
         console.print(t("step34.send_cancelled"))
         return False
@@ -873,7 +460,7 @@ def _resolve_agent_config(
     agent_name = args.agent or cfg.active_agent
     if agent_name not in cfg.agents:
         console.print(t("errors.unknown_agent", agent=agent_name, available=", ".join(cfg.agents)))
-        sys.exit(1)
+        sys.exit(EXIT_ERROR)
     agent_cfg = cfg.agents[agent_name]
     if args.model and isinstance(agent_cfg, ApiAgentConfig):
         agent_cfg = agent_cfg.model_copy(update={"model": args.model})

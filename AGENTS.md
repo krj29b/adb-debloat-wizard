@@ -8,8 +8,10 @@ Interactive Android ADB privacy/bloatware audit and debloat wizard packaged unde
 
 ### Key Modules & Files
 - `wizard.py` — Thin PEP 723 launcher adding `src/` to `sys.path` and delegating to `adb_debloat_wizard.cli:main`.
-- `src/adb_debloat_wizard/cli.py` — Interactive CLI (`audit`, `harden`, `rollback`), Rich/Markdown rendering, and prompt orchestration.
-- `src/adb_debloat_wizard/adb.py` — Bounded-timeout ADB runner, strict target-device checks, tri-state setting/AppOps/standby/package readers, read-only state dump, `dump_meta.json` fingerprinting, and explicit rollback command dispatch.
+- `src/adb_debloat_wizard/cli.py` — Interactive CLI routing (`audit`, `harden`, `rollback`), prompt orchestration, and exit-code propagation.
+- `src/adb_debloat_wizard/operations.py` — Prompt-free device operation workflows (`apply_disable_packages`, `apply_uninstall_fallback`, `apply_restrict_packages`, `apply_hardening_options`) backed by `RecoveryJournal`.
+- `src/adb_debloat_wizard/presentation.py` — Rich terminal tables, previews, workflow result formatting, and Markdown report rendering.
+- `src/adb_debloat_wizard/adb.py` — Bounded-timeout ADB runner, strict target-device checks, tri-state setting/AppOps/standby/package/override readers, read-only state dump, `dump_meta.json` fingerprinting, and explicit rollback command dispatch.
 - `src/adb_debloat_wizard/planner.py` — Deterministic eligibility checks, per-profile package state preservation, conflict detection, and imported-dump freshness/target write guards.
 - `src/adb_debloat_wizard/recovery.py` — Atomic exclusive transaction creation (`audits/recovery/`), pre-write journaling, live-state reconciliation, strict v2 validation, and validated legacy v1 migration.
 - `src/adb_debloat_wizard/agent.py` — Filtered CLI subprocess environment, provider/bundle preview, redaction across retries, and Pydantic validation retry loop.
@@ -53,7 +55,10 @@ When modifying `src/adb_debloat_wizard/locales/*.yml` or `src/`, run `uv run pyt
    - All writes and rollbacks bind strictly to the recorded `device_serial` via `require_adb_device()`. Never silently target a different connected device.
    - `RollbackEntry` is a strict discriminated union (`extra="forbid"`). Missing action-specific fields or unknown actions must reject the whole file with zero writes. Legacy v1 files migrate only through `migrate_legacy_rollback_dict()`.
    - State readers (`read_setting_state`, `read_appop_mode`, `read_standby_bucket`, `read_package_state`) return tri-state `ReadState` (`value`, `absent`, `unknown`). Never invent defaults on failed/empty/unfamiliar output; skip writes when prior state is `unknown`.
-   - `RecoveryJournal` persists each entry atomically (`pending` -> write -> live verify -> `completed`/`failed`/`uncertain`) before executing the ADB write. Interruption or timeout reconciles against live state before retrying or rolling back.
+   - `RecoveryJournal` persists each entry atomically (`pending` -> write -> unified live-state reconciliation -> `completed`/`failed`/`uncertain`) before executing the ADB write. `failed` is set only when the previous state is confirmed; unexpected third states or unreadable states remain `uncertain`.
+   - `save_record_atomic()` validates the serialized JSON against `RollbackRecord` before writing and preserves legacy v1 files once in `<file>.v1.bak`. Legacy `setting_put` entries use `intended_value_unavailable=True` instead of fabricating an intended value.
+   - Pre-rollback live checks mark already-reverted entries `rolled_back` without writing, preserve user-modified third states as `conflict` (`outcome="skipped_conflict"`), and leave insufficient-history/unreadable entries `uncertain`. Incomplete rollbacks (`failed`, `conflict`, or `uncertain`) exit with code `2` (`EXIT_ROLLBACK_INCOMPLETE`).
+   - Package disable/uninstall operations capture `previous_enabled_override` (`default` vs `enabled` vs `unknown`) via `read_package_enabled_override()` to restore exact `pm default-state` / `pm enable` when supported, falling back to effective availability when `"unknown"`.
    - Automatic rollback discovery scans only `audits/recovery/rollback_*.json` (non-recursive).
 4. **Explicit & deterministic changes**:
    - Interactive package and confirmation prompts default to unchecked / `False`.

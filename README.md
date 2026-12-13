@@ -124,7 +124,15 @@ uv run wizard.py rollback [OPTIONS] [FILE]
 | :--- | :--- | :--- |
 | `FILE` | Latest file in `audits/recovery/` | Optional path to a specific rollback JSON file. |
 | `--lang LANG` | From `config.yml` (`en`) | Override UI language. |
-| `--dry-run` | `False` | Print `adb shell pm enable` commands without executing them. |
+| `--dry-run` | `False` | Print planned restore commands without executing them. |
+
+#### Rollback Exit Codes
+
+| Code | Meaning |
+| :--- | :--- |
+| `0` | All entries restored (including verified idempotent no-ops), `--dry-run`, or user-cancelled. |
+| `1` | Missing/invalid rollback file, missing `adb`, or target device serial unavailable/mismatched. |
+| `2` | Rollback finished incomplete (one or more entries `failed`, `conflict`, or `uncertain`). |
 
 ---
 
@@ -147,8 +155,11 @@ uv run wizard.py rollback [OPTIONS] [FILE]
 ### Unsupported or Non-Automatic Recovery Cases
 
 - **Unreadable prior state**: If an AppOp mode, standby bucket, setting, or package state returns an ADB error, timeout, or unrecognized output (`unknown`), the wizard skips modifying that target rather than guessing a fallback value.
+- **Package enabled-state override fidelity**: When `dumpsys package` reliably reports a package's pre-change per-user override (`enabled=0` manifest default vs. `enabled=1` explicit override), rollback restores that exact state via `pm default-state` or `pm enable`. On devices or legacy v1 files where the override cannot be read (`unknown`), the wizard surfaces a notice and guarantees **effective availability** only (via `pm enable` / `pm install-existing`).
+- **Drift & conflict protection**: Before restoring any completed entry, rollback checks live device state. If live state already matches the previous state, it marks the entry `rolled_back` with zero writes; if live state differs from both the previous and wizard-applied values (e.g., a later user edit), it preserves the user's change, records `conflict`, and skips writing.
+- **Legacy v1 preservation**: Before updating a legacy v1 recovery file to v2, the original bytes are preserved once in `<file>.v1.bak`, and every replacement record is schema-validated before committing to disk.
 - **Non-system package uninstall fallback**: `pm uninstall -k --user` fallback is skipped for non-system packages because `pm install-existing` cannot restore user-installed APKs without their APK source.
-- **Uncertain entries after interruption/timeout**: If a write times out or is interrupted and live reconciliation cannot confirm either the previous or intended state, rollback marks/leaves the entry as `uncertain` for manual inspection instead of blindly overwriting the device.
+- **Uncertain entries after interruption/timeout**: If a write times out, is interrupted, or produces an unexplained third state, reconciliation marks the entry as `uncertain` (marking `failed` only when the previous state is confirmed) for manual inspection instead of blindly overwriting the device.
 
 ---
 
@@ -250,18 +261,20 @@ The default audit instructions are bundled inside the package at `src/adb_debloa
 
 ```text
 src/adb_debloat_wizard/
-├── __init__.py   # Package metadata
-├── adb.py        # Bounded-timeout ADB runner, strict state readers & read-only dump
-├── agent.py      # Filtered CLI runner, provider preview, redaction & retry loop
-├── cli.py        # 6-step CLI, Markdown/Rich tables, disable & rollback
-├── i18n.py       # importlib.resources YAML locale loader & --lang detection
-├── llm_api.py    # Direct HTTP LLM API clients (OpenAI-compat, Anthropic, Gemini)
-├── locales/      # Packaged translation catalogs (en, pl, de, fr, it)
-├── models.py     # Pydantic v2 models, discriminated-union rollback & dump verification
-├── planner.py    # Deterministic eligibility checks, conflicts & imported dump guards
-├── prompt.md     # Bundled default audit prompt
-└── recovery.py   # Atomic pre-write recovery journal, migration & reconciliation
-wizard.py         # Standalone PEP 723 launcher (delegates to adb_debloat_wizard.cli)
+├── __init__.py     # Package metadata
+├── adb.py          # Bounded-timeout ADB runner, strict state readers & read-only dump
+├── agent.py        # Filtered CLI runner, provider preview, redaction & retry loop
+├── cli.py          # Command routing, prompt orchestration & CLI exit-code handling
+├── i18n.py         # importlib.resources YAML locale loader & --lang detection
+├── llm_api.py      # Direct HTTP LLM API clients (OpenAI-compat, Anthropic, Gemini)
+├── locales/        # Packaged translation catalogs (en, pl, de, fr, it)
+├── models.py       # Pydantic v2 models, discriminated-union rollback & dump verification
+├── operations.py   # Prompt-free device operation workflows backed by RecoveryJournal
+├── planner.py      # Deterministic eligibility checks, conflicts & imported dump guards
+├── presentation.py # Rich terminal tables, previews, workflow output & Markdown rendering
+├── prompt.md       # Bundled default audit prompt
+└── recovery.py     # Atomic pre-write recovery journal, migration & reconciliation
+wizard.py           # Standalone PEP 723 launcher (delegates to adb_debloat_wizard.cli)
 ```
 
 You can invoke the CLI either via `uv run wizard.py ...` or via the installed script `uv run adb-debloat-wizard ...`.

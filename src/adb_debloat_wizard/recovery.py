@@ -16,8 +16,10 @@ from adb_debloat_wizard.adb import (
     VALID_APPOP_MODES,
     VALID_STANDBY_BUCKETS,
     AdbTimeoutError,
+    ReadState,
     build_rollback_adb_commands,
     read_appop_mode,
+    read_package_enabled_override,
     read_package_state,
     read_setting_state,
     read_standby_bucket,
@@ -27,6 +29,7 @@ from adb_debloat_wizard.adb import (
 from adb_debloat_wizard.models import (
     AppOpsRollbackEntry,
     DisableUserRollbackEntry,
+    PackageEnabledOverride,
     RollbackEntry,
     RollbackRecord,
     SettingRollbackEntry,
@@ -35,6 +38,19 @@ from adb_debloat_wizard.models import (
 )
 
 DEFAULT_RECOVERY_DIR = Path("audits") / "recovery"
+
+EXIT_OK = 0
+EXIT_ERROR = 1
+EXIT_ROLLBACK_INCOMPLETE = 2
+
+type LiveObservation = Literal[
+    "matches_previous",
+    "matches_intended",
+    "matches_both",
+    "conflict",
+    "insufficient_history",
+    "unknown",
+]
 
 _LEGACY_TOP_KEYS = frozenset({"created_at", "device_serial", "entries"})
 _LEGACY_ENTRY_KEYS = frozenset(
@@ -45,7 +61,13 @@ _LEGACY_ENTRY_KEYS = frozenset(
 @dataclass(frozen=True, slots=True)
 class RollbackOutcome:
     entry: RollbackEntry
-    outcome: Literal["restored", "skipped_unapplied", "skipped_uncertain", "failed"]
+    outcome: Literal[
+        "restored",
+        "skipped_unapplied",
+        "skipped_conflict",
+        "skipped_uncertain",
+        "failed",
+    ]
     detail: str = ""
 
 
@@ -53,9 +75,18 @@ class RollbackOutcome:
 class RollbackSummary:
     restored: int = 0
     skipped_unapplied: int = 0
+    skipped_conflict: int = 0
     skipped_uncertain: int = 0
     failed: int = 0
     outcomes: list[RollbackOutcome] = field(default_factory=list)
+
+    @property
+    def is_complete(self) -> bool:
+        return self.failed == 0 and self.skipped_uncertain == 0 and self.skipped_conflict == 0
+
+    @property
+    def exit_code(self) -> int:
+        return EXIT_OK if self.is_complete else EXIT_ROLLBACK_INCOMPLETE
 
 
 def discover_latest_recovery_file(recovery_dir: Path = DEFAULT_RECOVERY_DIR) -> Path | None:
@@ -66,6 +97,33 @@ def discover_latest_recovery_file(recovery_dir: Path = DEFAULT_RECOVERY_DIR) -> 
     if not candidates:
         return None
     return max(candidates, key=lambda p: p.stat().st_mtime)
+
+
+def legacy_v1_backup_path(path: Path) -> Path:
+    """Return the companion backup path used to preserve original legacy v1 files."""
+    return path.with_name(f"{path.name}.v1.bak")
+
+
+def _preserve_legacy_v1_backup(path: Path) -> Path | None:
+    if not path.is_file():
+        return None
+    raw_bytes = path.read_bytes()
+    try:
+        parsed = json.loads(raw_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    if not isinstance(parsed, dict) or "schema_version" in parsed:
+        return None
+
+    backup = legacy_v1_backup_path(path)
+    try:
+        with backup.open("xb") as fh:
+            fh.write(raw_bytes)
+            fh.flush()
+            os.fsync(fh.fileno())
+    except FileExistsError:
+        return backup
+    return backup
 
 
 def create_transaction_file(
@@ -100,12 +158,16 @@ def create_transaction_file(
 
 
 def save_record_atomic(path: Path, record: RollbackRecord) -> None:
-    """Persist a recovery record atomically via exclusive temp file + fsync + replace."""
+    """Validate serialized replacement, preserve legacy v1 files, and write atomically."""
+    payload = record.model_dump_json(indent=2)
+    RollbackRecord.model_validate_json(payload)
+    _preserve_legacy_v1_backup(path)
+
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = path.with_name(f".{path.name}.{uuid4().hex[:8]}.tmp")
     try:
         with tmp_path.open("x", encoding="utf-8") as fh:
-            fh.write(record.model_dump_json(indent=2))
+            fh.write(payload)
             fh.flush()
             os.fsync(fh.fileno())
         tmp_path.replace(path)
@@ -190,6 +252,8 @@ def _migrate_setting_entry(entry: dict[str, Any]) -> dict[str, Any]:
         "key": _require_nonempty_str(entry, "key"),
         "previous_present": previous_present,
         "previous_value": previous_value,
+        "intended_value": None,
+        "intended_value_unavailable": True,
         "status": "completed",
     }
 
@@ -239,121 +303,167 @@ def load_recovery_record(path: Path) -> RollbackRecord:
     return RollbackRecord.model_validate(migrated)
 
 
-def _match_disable_state(
+def _observe_enabled_override(
     adb: str,
     serial: str,
-    entry: DisableUserRollbackEntry,
-    target: Literal["previous", "intended"],
-) -> Literal["matches", "mismatch", "unknown"]:
+    uid: str,
+    package: str,
+    expected_override: PackageEnabledOverride,
+) -> tuple[LiveObservation, str]:
+    if expected_override not in ("default", "enabled"):
+        return "matches_previous", "enabled (effective availability only; override unknown)"
+    ov = read_package_enabled_override(adb, serial, uid, package)
+    if ov.status == "unknown":
+        return "unknown", ov.error or "enabled override unreadable"
+    if ov.status == "value" and ov.value == expected_override:
+        return "matches_previous", f"enabled (override={ov.value})"
+    observed = ov.value or ov.status
+    return "conflict", f"enabled (override={observed})"
+
+
+def _observe_disable_state(
+    adb: str, serial: str, entry: DisableUserRollbackEntry
+) -> tuple[LiveObservation, str]:
     uid = entry.profile.removeprefix("u")
-    expected = entry.previous_state if target == "previous" else entry.intended_state
     state = read_package_state(adb, serial, uid, entry.package)
     if state.status == "unknown":
-        return "unknown"
-    if state.status == "value" and state.value == expected:
-        return "matches"
-    return "mismatch"
+        return "unknown", state.error or "package state unreadable"
+    if state.status == "value" and state.value == "disabled":
+        return "matches_intended", "disabled"
+    if state.status == "value" and state.value == "enabled":
+        return _observe_enabled_override(
+            adb, serial, uid, entry.package, entry.previous_enabled_override
+        )
+    return "conflict", state.value or state.status
 
 
-def _match_uninstall_state(
-    adb: str,
-    serial: str,
-    entry: UninstallUserRollbackEntry,
-    target: Literal["previous", "intended"],
-) -> Literal["matches", "mismatch", "unknown"]:
+def _observe_uninstall_state(
+    adb: str, serial: str, entry: UninstallUserRollbackEntry
+) -> tuple[LiveObservation, str]:
     uid = entry.profile.removeprefix("u")
-    expected = entry.previous_state if target == "previous" else entry.intended_state
     state = read_package_state(adb, serial, uid, entry.package)
     if state.status == "unknown":
-        return "unknown"
-    if state.status == "value" and state.value == expected:
-        return "matches"
-    if target == "intended" and state.status == "absent":
-        return "matches"
-    return "mismatch"
+        return "unknown", state.error or "package state unreadable"
+    if state.status == "absent" or (state.status == "value" and state.value == "uninstalled"):
+        return "matches_intended", "uninstalled"
+    if state.status == "value" and state.value == entry.previous_state:
+        if entry.previous_state == "enabled":
+            return _observe_enabled_override(
+                adb, serial, uid, entry.package, entry.previous_enabled_override
+            )
+        return "matches_previous", "disabled"
+    return "conflict", state.value or state.status
 
 
-def _match_appop_state(
-    adb: str,
-    serial: str,
-    entry: AppOpsRollbackEntry,
-    target: Literal["previous", "intended"],
-) -> Literal["matches", "mismatch", "unknown"]:
+def _classify_value_match(
+    observed: str, previous: str, intended: str
+) -> tuple[LiveObservation, str]:
+    if observed == previous and observed == intended:
+        return "matches_both", observed
+    if observed == intended:
+        return "matches_intended", observed
+    if observed == previous:
+        return "matches_previous", observed
+    return "conflict", observed
+
+
+def _observe_appop_state(
+    adb: str, serial: str, entry: AppOpsRollbackEntry
+) -> tuple[LiveObservation, str]:
     uid = entry.profile.removeprefix("u")
-    expected = entry.previous_mode if target == "previous" else entry.intended_mode
     state = read_appop_mode(adb, serial, uid, entry.package, entry.op)
-    if state.status != "value":
-        return "unknown"
-    return "matches" if state.value == expected else "mismatch"
+    if state.status != "value" or state.value is None:
+        return "unknown", state.error or "appop state unreadable"
+    return _classify_value_match(state.value, entry.previous_mode, entry.intended_mode)
 
 
-def _match_standby_state(
-    adb: str,
-    serial: str,
-    entry: StandbyBucketRollbackEntry,
-    target: Literal["previous", "intended"],
-) -> Literal["matches", "mismatch", "unknown"]:
+def _observe_standby_state(
+    adb: str, serial: str, entry: StandbyBucketRollbackEntry
+) -> tuple[LiveObservation, str]:
     uid = entry.profile.removeprefix("u")
-    expected = entry.previous_bucket if target == "previous" else entry.intended_bucket
     state = read_standby_bucket(adb, serial, uid, entry.package)
-    if state.status != "value":
-        return "unknown"
-    return "matches" if state.value == expected else "mismatch"
+    if state.status != "value" or state.value is None:
+        return "unknown", state.error or "standby bucket unreadable"
+    return _classify_value_match(state.value, entry.previous_bucket, entry.intended_bucket)
 
 
-def _match_setting_state(
-    adb: str,
-    serial: str,
-    entry: SettingRollbackEntry,
-    target: Literal["previous", "intended"],
-) -> Literal["matches", "mismatch", "unknown"]:
+def _setting_matches_previous(state: ReadState[str], entry: SettingRollbackEntry) -> bool:
+    if not entry.previous_present:
+        return state.status == "absent"
+    return state.status == "value" and state.value == entry.previous_value
+
+
+def _classify_setting_match(
+    is_prev: bool, is_intended: bool, observed: str
+) -> tuple[LiveObservation, str]:
+    if is_prev and is_intended:
+        return "matches_both", observed
+    if is_intended:
+        return "matches_intended", observed
+    if is_prev:
+        return "matches_previous", observed
+    return "conflict", observed
+
+
+def _observe_setting_state(
+    adb: str, serial: str, entry: SettingRollbackEntry
+) -> tuple[LiveObservation, str]:
     state = read_setting_state(adb, serial, entry.namespace, entry.key)
     if state.status == "unknown":
-        return "unknown"
-    if target == "intended":
-        if state.status == "value" and state.value == entry.intended_value:
-            return "matches"
-        return "mismatch"
-    if not entry.previous_present:
-        return "matches" if state.status == "absent" else "mismatch"
-    if state.status == "value" and state.value == entry.previous_value:
-        return "matches"
-    return "mismatch"
+        return "unknown", state.error or "setting state unreadable"
+
+    observed = "null" if state.status == "absent" else (state.value or "")
+    is_prev = _setting_matches_previous(state, entry)
+    if entry.intended_value_unavailable or entry.intended_value is None:
+        return ("matches_previous", observed) if is_prev else ("insufficient_history", observed)
+
+    is_intended = state.status == "value" and state.value == entry.intended_value
+    return _classify_setting_match(is_prev, is_intended, observed)
 
 
-def check_entry_live_match(
-    adb: str,
-    serial: str,
-    entry: RollbackEntry,
-    target: Literal["previous", "intended"],
-) -> Literal["matches", "mismatch", "unknown"]:
-    """Compare live device state against an entry's previous or intended state."""
+def observe_entry_live_state(
+    adb: str, serial: str, entry: RollbackEntry
+) -> tuple[LiveObservation, str]:
+    """Observe live device state and classify it against previous and intended states."""
     match entry:
         case DisableUserRollbackEntry():
-            return _match_disable_state(adb, serial, entry, target)
+            return _observe_disable_state(adb, serial, entry)
         case UninstallUserRollbackEntry():
-            return _match_uninstall_state(adb, serial, entry, target)
+            return _observe_uninstall_state(adb, serial, entry)
         case AppOpsRollbackEntry():
-            return _match_appop_state(adb, serial, entry, target)
+            return _observe_appop_state(adb, serial, entry)
         case StandbyBucketRollbackEntry():
-            return _match_standby_state(adb, serial, entry, target)
+            return _observe_standby_state(adb, serial, entry)
         case SettingRollbackEntry():
-            return _match_setting_state(adb, serial, entry, target)
+            return _observe_setting_state(adb, serial, entry)
         case _:
             raise ValueError(f"Unsupported rollback entry: {entry!r}")
 
 
-def _reconcile_entry(adb: str, serial: str, entry: RollbackEntry, error_hint: str) -> None:
-    if check_entry_live_match(adb, serial, entry, "intended") == "matches":
+def _uncertain_reason(obs: LiveObservation, detail: str) -> str:
+    if obs == "conflict":
+        return f"Unexpected live state ({detail}) matches neither previous nor intended state"
+    if obs == "insufficient_history":
+        return f"Insufficient historical intended value to verify live state ({detail})"
+    return f"Live state could not be read ({detail})"
+
+
+def _reconcile_entry(adb: str, serial: str, entry: RollbackEntry, error_hint: str | None) -> None:
+    obs, detail = observe_entry_live_state(adb, serial, entry)
+    if obs in ("matches_intended", "matches_both"):
         entry.status = "completed"
         entry.error = None
         return
-    if check_entry_live_match(adb, serial, entry, "previous") == "matches":
+    if obs == "matches_previous":
+        if isinstance(entry, SettingRollbackEntry) and entry.intended_value_unavailable:
+            entry.status = "rolled_back"
+            entry.error = None
+            return
         entry.status = "failed"
-        entry.error = error_hint
+        entry.error = error_hint or f"Confirmed previous state ({detail}); change was not applied"
         return
     entry.status = "uncertain"
-    entry.error = error_hint
+    entry.error = error_hint or _uncertain_reason(obs, detail)
 
 
 def reconcile_record(adb: str, serial: str, record: RollbackRecord, path: Path) -> RollbackRecord:
@@ -363,12 +473,7 @@ def reconcile_record(adb: str, serial: str, record: RollbackRecord, path: Path) 
         if entry.status not in ("pending", "uncertain"):
             continue
         changed = True
-        _reconcile_entry(
-            adb,
-            serial,
-            entry,
-            entry.error or "Reconciled: change was not applied",
-        )
+        _reconcile_entry(adb, serial, entry, entry.error)
     if changed:
         save_record_atomic(path, record)
     return record
@@ -395,35 +500,20 @@ class RecoveryJournal:
         write_args: list[str],
         timeout: float,
     ) -> RollbackEntry:
-        """Persist pending entry, run ADB write, verify live state, and persist outcome."""
+        """Persist pending entry, run ADB write, reconcile live state, and persist outcome."""
         path, record = self.ensure_initialized()
         entry.status = "pending"
         entry.error = None
         record.entries.append(entry)
         save_record_atomic(path, record)
 
+        error_hint: str | None = None
         try:
             run_adb(adb, write_args, serial=self.device_serial, timeout=timeout)
-        except AdbTimeoutError as exc:
-            _reconcile_entry(adb, self.device_serial, entry, str(exc))
-            save_record_atomic(path, record)
-            return entry
-        except RuntimeError as exc:
-            _reconcile_entry(adb, self.device_serial, entry, str(exc))
-            save_record_atomic(path, record)
-            return entry
+        except (AdbTimeoutError, RuntimeError) as exc:
+            error_hint = str(exc)
 
-        match = check_entry_live_match(adb, self.device_serial, entry, "intended")
-        if match == "matches":
-            entry.status = "completed"
-            entry.error = None
-        elif match == "mismatch":
-            entry.status = "failed"
-            entry.error = "Post-write verification did not observe intended state"
-        else:
-            entry.status = "uncertain"
-            entry.error = "Post-write state could not be read"
-
+        _reconcile_entry(adb, self.device_serial, entry, error_hint)
         save_record_atomic(path, record)
         return entry
 
@@ -434,44 +524,85 @@ def _entry_timeout(entry: RollbackEntry) -> float:
     return ADB_TIMEOUT_QUICK
 
 
-def _restore_completed_entry(
-    adb: str, serial: str, entry: RollbackEntry, summary: RollbackSummary
-) -> None:
-    try:
-        outs: list[str] = []
-        timeout = _entry_timeout(entry)
-        for cmd in build_rollback_adb_commands(entry):
-            outs.append(run_adb(adb, cmd, serial=serial, timeout=timeout).strip())
-    except RuntimeError as exc:
-        entry.status = "uncertain"
-        entry.error = str(exc)
-        summary.failed += 1
-        summary.outcomes.append(RollbackOutcome(entry=entry, outcome="failed", detail=str(exc)))
-        return
+def _mark_restored(entry: RollbackEntry, summary: RollbackSummary, detail: str) -> None:
+    entry.status = "rolled_back"
+    entry.error = None
+    summary.restored += 1
+    summary.outcomes.append(RollbackOutcome(entry=entry, outcome="restored", detail=detail))
 
-    verified = check_entry_live_match(adb, serial, entry, "previous")
-    if verified == "matches":
-        entry.status = "rolled_back"
-        entry.error = None
-        summary.restored += 1
-        summary.outcomes.append(
-            RollbackOutcome(
-                entry=entry,
-                outcome="restored",
-                detail=" | ".join(o for o in outs if o) or entry.action,
-            )
-        )
-        return
 
-    msg = (
-        "Post-rollback verification failed"
-        if verified == "mismatch"
-        else "Post-rollback state unreadable"
-    )
+def _mark_rollback_failed(entry: RollbackEntry, summary: RollbackSummary, msg: str) -> None:
     entry.status = "uncertain"
     entry.error = msg
     summary.failed += 1
     summary.outcomes.append(RollbackOutcome(entry=entry, outcome="failed", detail=msg))
+
+
+def _is_effective_only_package(entry: RollbackEntry) -> bool:
+    return (
+        isinstance(entry, DisableUserRollbackEntry | UninstallUserRollbackEntry)
+        and entry.previous_state == "enabled"
+        and entry.previous_enabled_override == "unknown"
+    )
+
+
+def _run_restore_commands(
+    adb: str, serial: str, entry: RollbackEntry, summary: RollbackSummary
+) -> None:
+    try:
+        timeout = _entry_timeout(entry)
+        outs = [
+            run_adb(adb, cmd, serial=serial, timeout=timeout).strip()
+            for cmd in build_rollback_adb_commands(entry)
+        ]
+    except RuntimeError as exc:
+        _mark_rollback_failed(entry, summary, str(exc))
+        return
+
+    post_obs, post_detail = observe_entry_live_state(adb, serial, entry)
+    if post_obs in ("matches_previous", "matches_both"):
+        cmd_out = " | ".join(o for o in outs if o) or entry.action
+        detail = f"{cmd_out} ({post_detail})" if _is_effective_only_package(entry) else cmd_out
+        _mark_restored(entry, summary, detail)
+        return
+
+    msg = (
+        f"Post-rollback state unreadable ({post_detail})"
+        if post_obs == "unknown"
+        else f"Post-rollback verification failed ({post_detail})"
+    )
+    _mark_rollback_failed(entry, summary, msg)
+
+
+def _restore_completed_entry(
+    adb: str, serial: str, entry: RollbackEntry, summary: RollbackSummary
+) -> None:
+    obs, detail = observe_entry_live_state(adb, serial, entry)
+    if obs in ("matches_previous", "matches_both"):
+        _mark_restored(entry, summary, f"already at previous state ({detail})")
+        return
+
+    if obs == "conflict":
+        msg = f"Conflict: live state ({detail}) differs from both previous and intended"
+        entry.status = "conflict"
+        entry.error = msg
+        summary.skipped_conflict += 1
+        summary.outcomes.append(
+            RollbackOutcome(entry=entry, outcome="skipped_conflict", detail=msg)
+        )
+        return
+
+    if obs in ("unknown", "insufficient_history"):
+        msg = _uncertain_reason(obs, detail)
+        entry.status = "uncertain"
+        entry.error = msg
+        summary.skipped_uncertain += 1
+        summary.outcomes.append(
+            RollbackOutcome(entry=entry, outcome="skipped_uncertain", detail=msg)
+        )
+        return
+
+    _run_restore_commands(adb, serial, entry, summary)
 
 
 def execute_rollback_record(adb: str, record: RollbackRecord, path: Path) -> RollbackSummary:
@@ -487,7 +618,7 @@ def execute_rollback_record(adb: str, record: RollbackRecord, path: Path) -> Rol
                 RollbackOutcome(entry=entry, outcome="skipped_unapplied", detail=entry.status)
             )
             continue
-        if entry.status != "completed":
+        if entry.status not in ("completed", "conflict"):
             summary.skipped_uncertain += 1
             summary.outcomes.append(
                 RollbackOutcome(
