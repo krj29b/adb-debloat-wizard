@@ -166,6 +166,15 @@ def print_uninstall_results(results: Sequence[UninstallItemResult]) -> None:
                     package=res.item.package,
                 )
             )
+        elif res.status == "skipped_state":
+            console.print(
+                t(
+                    "step6.uninstall_skipped",
+                    profile=res.item.profile,
+                    package=res.item.package,
+                    reason=res.detail,
+                )
+            )
         elif res.status == "uninstalled":
             console.print(
                 t(
@@ -175,6 +184,14 @@ def print_uninstall_results(results: Sequence[UninstallItemResult]) -> None:
                     output=res.detail,
                 )
             )
+            if res.previous_enabled_override == "unknown":
+                console.print(
+                    t(
+                        "step6.override_unknown_notice",
+                        profile=res.item.profile,
+                        package=res.item.package,
+                    )
+                )
         else:
             console.print(
                 t(
@@ -275,12 +292,68 @@ def print_rollback_panel(rollback_path: Path, record: RollbackRecord) -> None:
     )
 
 
+def _format_uncertain_dry_run(entry: RollbackEntry, profile_or_ns: str, pkg_or_key: str) -> str:
+    detail = entry.error or entry.status
+    if entry.restore_checkpoint is not None:
+        return t(
+            "rollback.dry_run_checkpoint",
+            done=entry.restore_checkpoint.completed_steps,
+            total=entry.restore_checkpoint.total_steps,
+            profile=profile_or_ns,
+            package=pkg_or_key,
+            detail=detail,
+        )
+    return t(
+        "rollback.dry_run_uncertain",
+        profile=profile_or_ns,
+        package=pkg_or_key,
+        detail=detail,
+    )
+
+
+def _format_non_candidate_dry_run(entry: RollbackEntry) -> str | None:
+    profile_or_ns, pkg_or_key = _entry_label(entry)
+    if entry.status in ("failed", "rolled_back"):
+        return t(
+            "rollback.dry_run_no_write",
+            status=entry.status,
+            profile=profile_or_ns,
+            package=pkg_or_key,
+        )
+    if isinstance(entry, SettingRollbackEntry) and (
+        entry.intended_value_unavailable or entry.intended_value is None
+    ):
+        return t("rollback.dry_run_unavailable", profile=profile_or_ns, package=pkg_or_key)
+    if entry.status == "pending":
+        return t("rollback.dry_run_pending", profile=profile_or_ns, package=pkg_or_key)
+    if entry.status == "conflict":
+        return t(
+            "rollback.dry_run_conflict",
+            profile=profile_or_ns,
+            package=pkg_or_key,
+            detail=entry.error or entry.status,
+        )
+    if entry.status == "uncertain":
+        return _format_uncertain_dry_run(entry, profile_or_ns, pkg_or_key)
+    return None
+
+
+def _print_rollback_dry_run_entry(serial: str, entry: RollbackEntry) -> None:
+    non_candidate = _format_non_candidate_dry_run(entry)
+    if non_candidate is not None:
+        console.print(non_candidate)
+        return
+
+    profile_or_ns, pkg_or_key = _entry_label(entry)
+    console.print(t("rollback.dry_run_conditional", profile=profile_or_ns, package=pkg_or_key))
+    for cmd in build_rollback_adb_commands(entry):
+        console.print(f"    adb -s {serial} {' '.join(cmd)}", soft_wrap=True)
+
+
 def print_rollback_dry_run(record: RollbackRecord) -> None:
+    console.print(t("rollback.dry_run_notice"))
     for entry in reversed(record.entries):
-        if entry.status in ("failed", "rolled_back"):
-            continue
-        for cmd in build_rollback_adb_commands(entry):
-            console.print(f"  adb -s {record.device_serial} {' '.join(cmd)}", soft_wrap=True)
+        _print_rollback_dry_run_entry(record.device_serial, entry)
 
 
 def _format_rollback_outcome(outcome: RollbackOutcome) -> str:

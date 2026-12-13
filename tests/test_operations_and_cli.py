@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 import pytest
 import questionary
@@ -337,3 +338,198 @@ def test_r06_operations_workflows_execute_without_terminal_prompts(
     assert len(hard_res.entries) == 1
     assert hard_res.entries[0].status == "completed"
     assert settings_state["wifi_scan_always_enabled"] == "0"
+
+
+def _make_a302_fake_adb(
+    devices: list[str],
+    packages: dict[str, dict[str, Any]],
+    writes: list[list[str]],
+    on_uninstall: Callable[[str], None] | None = None,
+) -> Callable[..., adb.AdbCommandResult]:
+    def fake_run_adb_result(
+        _adb: str, args: list[str], serial: str | None = None, timeout: float = 10.0
+    ) -> adb.AdbCommandResult:
+        if args == ["devices"]:
+            body = "\n".join(f"{s}\tdevice" for s in devices)
+            return adb.AdbCommandResult(0, f"List of devices attached\n{body}\n", "")
+        if args[:4] == ["shell", "pm", "list", "packages"]:
+            return _a302_list_packages(args, packages)
+        if args[:3] == ["shell", "dumpsys", "package"]:
+            return _a302_dumpsys(args[3], packages)
+        if args[:4] == ["shell", "pm", "uninstall", "-k"]:
+            pkg = args[6]
+            writes.append(args)
+            packages[pkg]["state"] = "uninstalled"
+            if on_uninstall is not None:
+                on_uninstall(pkg)
+            return adb.AdbCommandResult(0, "Success\n", "")
+        return adb.AdbCommandResult(0, "", "")
+
+    return fake_run_adb_result
+
+
+def _a302_list_packages(
+    args: list[str], packages: dict[str, dict[str, Any]]
+) -> adb.AdbCommandResult:
+    flag, pkg = args[4], args[7]
+    info = packages.get(pkg, {})
+    if flag == "-s":
+        return (
+            adb.AdbCommandResult(0, f"package:{pkg}\n", "")
+            if info.get("system")
+            else adb.AdbCommandResult(0, "", "")
+        )
+    if info.get("state_unknown"):
+        return adb.AdbCommandResult(1, "", "error: unreadable")
+    st = info.get("state", "absent")
+    if (
+        (flag == "-e" and st == "enabled")
+        or (flag == "-d" and st == "disabled")
+        or (flag == "-u" and st == "uninstalled")
+    ):
+        return adb.AdbCommandResult(0, f"package:{pkg}\n", "")
+    return adb.AdbCommandResult(0, "", "")
+
+
+def _a302_dumpsys(pkg: str, packages: dict[str, dict[str, Any]]) -> adb.AdbCommandResult:
+    info = packages.get(pkg, {})
+    if info.get("override_unknown"):
+        return adb.AdbCommandResult(1, "", "Permission denial")
+    ov = info.get("override", "default")
+    code = {"default": "0", "enabled": "1", "disabled": "3"}.get(ov, "0")
+    installed = "false" if info.get("state") == "absent" else "true"
+    return adb.AdbCommandResult(
+        0, f"Package [{pkg}] (1):\n  User 0: installed={installed} enabled={code}\n", ""
+    )
+
+
+def test_a302_uninstall_fallback_rechecks_live_state_and_skips_stale_snapshots(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    i18n.set_language("en")
+    _forbid_prompts(monkeypatch)
+    item = models.SafePackageFinding(
+        package="com.example.sys", profile="u0", reason="System bloat", risk="low"
+    )
+    crit_item = models.SafePackageFinding(
+        package="com.android.systemui", profile="u0", reason="Critical", risk="low"
+    )
+
+    devices = ["DEV1"]
+    packages: dict[str, dict[str, Any]] = {
+        item.package: {"system": True, "state": "enabled", "override": "default"},
+        crit_item.package: {"system": True, "state": "enabled", "override": "default"},
+    }
+    writes: list[list[str]] = []
+    monkeypatch.setattr(adb, "run_adb_result", _make_a302_fake_adb(devices, packages, writes))
+
+    # 1. Disabled during confirmation -> zero writes
+    journal = recovery.RecoveryJournal(tmp_path / "j1", "DEV1")
+    packages[item.package]["state"] = "disabled"
+    res_dis = operations.apply_uninstall_fallback("adb", "DEV1", [(item, "default")], journal)
+    assert writes == []
+    assert res_dis.results[0].status == "skipped_state"
+    assert "disabled" in res_dis.results[0].detail
+
+    # 2. Missing / absent -> zero writes
+    packages[item.package]["state"] = "absent"
+    res_abs = operations.apply_uninstall_fallback("adb", "DEV1", [(item, "default")], journal)
+    assert writes == []
+    assert res_abs.results[0].status == "skipped_state"
+
+    # 3. Newly ineligible (non-system or critical) -> zero writes
+    packages[item.package] = {"system": False, "state": "enabled", "override": "default"}
+    res_nonsys = operations.apply_uninstall_fallback("adb", "DEV1", [(item, "default")], journal)
+    res_crit = operations.apply_uninstall_fallback("adb", "DEV1", [(crit_item, "default")], journal)
+    assert writes == []
+    assert res_nonsys.results[0].status == "irreversible"
+    assert res_crit.results[0].status == "irreversible"
+
+    # 4. Changed override -> zero writes
+    packages[item.package] = {"system": True, "state": "enabled", "override": "enabled"}
+    res_ov = operations.apply_uninstall_fallback("adb", "DEV1", [(item, "default")], journal)
+    assert writes == []
+    assert res_ov.results[0].status == "skipped_state"
+    assert "override changed" in res_ov.results[0].detail
+
+    # 5. Unreadable state or unreadable override -> zero writes
+    packages[item.package] = {
+        "system": True,
+        "state": "enabled",
+        "override": "default",
+        "state_unknown": True,
+    }
+    res_unk_st = operations.apply_uninstall_fallback("adb", "DEV1", [(item, "default")], journal)
+    packages[item.package] = {
+        "system": True,
+        "state": "enabled",
+        "override": "default",
+        "override_unknown": True,
+    }
+    res_unk_ov = operations.apply_uninstall_fallback("adb", "DEV1", [(item, "default")], journal)
+    assert writes == []
+    assert res_unk_st.results[0].status == "skipped_state"
+    assert res_unk_ov.results[0].status == "skipped_state"
+
+    # 6. Disconnected device -> zero writes
+    packages[item.package] = {"system": True, "state": "enabled", "override": "default"}
+    devices[:] = []
+    res_disc = operations.apply_uninstall_fallback("adb", "DEV1", [(item, "default")], journal)
+    assert writes == []
+    assert res_disc.results[0].status == "skipped_state"
+
+    # 7. Unchanged eligible package -> proceeds once with freshly verified state
+    devices[:] = ["DEV1"]
+    res_ok = operations.apply_uninstall_fallback("adb", "DEV1", [(item, "default")], journal)
+    assert len(writes) == 1
+    assert res_ok.results[0].status == "uninstalled"
+    assert res_ok.results[0].previous_enabled_override == "default"
+    assert isinstance(res_ok.results[0].entry, models.UninstallUserRollbackEntry)
+    assert res_ok.results[0].entry.previous_state == "enabled"
+    assert res_ok.results[0].entry.previous_enabled_override == "default"
+
+
+def test_a302_uninstall_fallback_batch_rechecks_each_item_independently(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    i18n.set_language("en")
+    _forbid_prompts(monkeypatch)
+    item1 = models.SafePackageFinding(
+        package="com.example.first", profile="u0", reason="First", risk="low"
+    )
+    item2 = models.SafePackageFinding(
+        package="com.example.second", profile="u0", reason="Second", risk="low"
+    )
+
+    devices = ["DEV1"]
+    packages: dict[str, dict[str, Any]] = {
+        item1.package: {"system": True, "state": "enabled", "override": "default"},
+        item2.package: {"system": True, "state": "enabled", "override": "enabled"},
+    }
+    writes: list[list[str]] = []
+
+    def mutate_second_after_first(pkg: str) -> None:
+        if pkg == item1.package:
+            packages[item2.package]["state"] = "disabled"
+
+    monkeypatch.setattr(
+        adb,
+        "run_adb_result",
+        _make_a302_fake_adb(devices, packages, writes, on_uninstall=mutate_second_after_first),
+    )
+
+    journal = recovery.RecoveryJournal(tmp_path / "batch", "DEV1")
+    res = operations.apply_uninstall_fallback(
+        "adb",
+        "DEV1",
+        [(item1, "default"), (item2, "enabled")],
+        journal,
+    )
+    assert [r.status for r in res.results] == ["uninstalled", "skipped_state"]
+    assert len(writes) == 1
+    assert writes[0][-1] == item1.package
+
+    presentation.print_uninstall_results(res.results)
+    out = capsys.readouterr().out
+    assert "SKIPPED fallback" in out
+    assert "com.example.second" in out

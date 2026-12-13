@@ -10,7 +10,7 @@ Interactive Android ADB privacy/bloatware audit and debloat wizard powered by pl
 - **Safety-first interactive selection**: Displays categorized findings (`safe_to_disable`, `move_to_shelter`, `manual_review`) in terminal tables. All checkboxes and write confirmations start unchecked/`False` by default, deterministic eligibility checks exclude already-disabled, absent, or potentially critical packages independently of the AI, and conflicting recommendations are blocked for review.
 - **Durable recovery & device binding**: Every change is persisted atomically (`pending` → live verification → `completed`/`failed`/`uncertain`) with a unique transaction ID under `audits/recovery/rollback_<YYYYMMDD_HHMMSS>_<tx_id>.json` before the ADB command runs, bound strictly to the recorded `device_serial`.
 - **Provider & bundle transparency**: Previews the target AI provider/endpoint, categories, and byte size before transmitting, supports `--exclude-category` and `--redact` (enforced across retries), and filters CLI subprocess environments to OS essentials plus `pass_env`.
-- **Localized UI & reports**: Packaged translations in `src/adb_debloat_wizard/locales/` for English (`en`), Polish (`pl`), German (`de`), French (`fr`), and Italian (`it`), loaded via `importlib.resources` so installed wheels work from any directory.
+- **Localized UI & reports**: Packaged translations in `src/adb_debloat_wizard/locales/` for English (`en`), Polish (`pl`), German (`de`), French (`fr`), Italian (`it`), and Spanish (`es`), loaded via `importlib.resources` so installed wheels work from any directory.
 
 ---
 
@@ -81,7 +81,7 @@ uv run wizard.py [--lang LANG] {audit,harden,rollback} ...
 
 | Option | Description |
 | :--- | :--- |
-| `--lang LANG` | UI and report language code (e.g., `en`, `pl`, `de`, `fr`, `it`). Overrides `language` in `config.yml`. |
+| `--lang LANG` | UI and report language code (e.g., `en`, `pl`, `de`, `fr`, `it`, `es`). Overrides `language` in `config.yml`. |
 
 ### `audit` Subcommand
 
@@ -155,11 +155,13 @@ uv run wizard.py rollback [OPTIONS] [FILE]
 ### Unsupported or Non-Automatic Recovery Cases
 
 - **Unreadable prior state**: If an AppOp mode, standby bucket, setting, or package state returns an ADB error, timeout, or unrecognized output (`unknown`), the wizard skips modifying that target rather than guessing a fallback value.
-- **Package enabled-state override fidelity**: When `dumpsys package` reliably reports a package's pre-change per-user override (`enabled=0` manifest default vs. `enabled=1` explicit override), rollback restores that exact state via `pm default-state` or `pm enable`. On devices or legacy v1 files where the override cannot be read (`unknown`), the wizard surfaces a notice and guarantees **effective availability** only (via `pm enable` / `pm install-existing`).
+- **Package enabled-state override fidelity & checkpointed resumption**: When `dumpsys package` reliably reports a package's pre-change per-user override (`enabled=0` manifest default vs. `enabled=1` explicit override), rollback restores that exact state via `pm default-state` or `pm enable`. Multi-step package restorations (`pm install-existing` followed by `pm default-state` / `pm enable` / `pm disable-user`) persist a `restore_checkpoint` before and after each step so an interrupted restore can resume only the verified remaining step on retry, while preserving any conflicting user changes made during a gap. On devices or legacy v1 files where the override cannot be read (`unknown`), the wizard surfaces a notice and guarantees **effective availability** only (via `pm enable` / `pm install-existing`).
 - **Drift & conflict protection**: Before restoring any completed entry, rollback checks live device state. If live state already matches the previous state, it marks the entry `rolled_back` with zero writes; if live state differs from both the previous and wizard-applied values (e.g., a later user edit), it preserves the user's change, records `conflict`, and skips writing.
+- **Offline rollback preview (`--dry-run`)**: `rollback --dry-run` makes no device connection and never mutates the journal. It clearly distinguishes candidate commands (evaluated against live device state at execution time) from `failed`/`rolled_back` entries, legacy `setting_put` records missing historical intended values, and `pending`/`uncertain`/`conflict` entries requiring live reconciliation or manual review.
 - **Legacy v1 preservation**: Before updating a legacy v1 recovery file to v2, the original bytes are preserved once in `<file>.v1.bak`, and every replacement record is schema-validated before committing to disk.
-- **Non-system package uninstall fallback**: `pm uninstall -k --user` fallback is skipped for non-system packages because `pm install-existing` cannot restore user-installed APKs without their APK source.
+- **Fresh pre-write checks for uninstall fallback**: `pm uninstall -k --user` fallback is skipped for non-system or critical packages and re-verifies the target device, profile eligibility, live effective state, and enabled override immediately before each item's write so stale confirmation snapshots cannot overwrite intervening changes.
 - **Uncertain entries after interruption/timeout**: If a write times out, is interrupted, or produces an unexplained third state, reconciliation marks the entry as `uncertain` (marking `failed` only when the previous state is confirmed) for manual inspection instead of blindly overwriting the device.
+- **Beta verification scope**: Automated CI validates all workflows against mocked ADB responses; live physical-device / emulator verification, concurrent recovery attempts, and storage-exhaustion recovery remain outside the automated offline suite.
 
 ---
 
@@ -235,6 +237,7 @@ Catalogs are packaged inside `src/adb_debloat_wizard/locales/*.yml`:
 - `de.yml` (German)
 - `fr.yml` (French)
 - `it.yml` (Italian)
+- `es.yml` (Spanish)
 
 To add a new language:
 1. Copy `src/adb_debloat_wizard/locales/en.yml` to `src/adb_debloat_wizard/locales/<code>.yml` and translate the values (preserving `{placeholder}` tokens).
@@ -267,7 +270,7 @@ src/adb_debloat_wizard/
 ├── cli.py          # Command routing, prompt orchestration & CLI exit-code handling
 ├── i18n.py         # importlib.resources YAML locale loader & --lang detection
 ├── llm_api.py      # Direct HTTP LLM API clients (OpenAI-compat, Anthropic, Gemini)
-├── locales/        # Packaged translation catalogs (en, pl, de, fr, it)
+├── locales/        # Packaged translation catalogs (en, pl, de, fr, it, es)
 ├── models.py       # Pydantic v2 models, discriminated-union rollback & dump verification
 ├── operations.py   # Prompt-free device operation workflows backed by RecoveryJournal
 ├── planner.py      # Deterministic eligibility checks, conflicts & imported dump guards

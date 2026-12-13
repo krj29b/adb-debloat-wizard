@@ -19,7 +19,7 @@ Interactive Android ADB privacy/bloatware audit and debloat wizard packaged unde
 - `src/adb_debloat_wizard/models.py` — Pydantic v2 models, discriminated-union rollback schemas, and anti-hallucination dump verification.
 - `src/adb_debloat_wizard/i18n.py` — `importlib.resources`-backed YAML locale loader and `--lang` detection.
 - `src/adb_debloat_wizard/prompt.md` — Bundled default audit instructions.
-- `src/adb_debloat_wizard/locales/*.yml` — Packaged translation catalogs (`en.yml`, `pl.yml`, `de.yml`, `fr.yml`, `it.yml`). `en.yml` is the canonical fallback.
+- `src/adb_debloat_wizard/locales/*.yml` — Packaged translation catalogs (`en.yml`, `pl.yml`, `de.yml`, `fr.yml`, `it.yml`, `es.yml`). `en.yml` is the canonical fallback.
 - `config.yml` — Default `language`, `active_agent`, and CLI/API agent definitions (`pass_env` allowlists for CLI agents).
 - `scripts/quality_gate.py` — Strict local/CI gate (Ruff format/lint/C90, Pyright, Radon A/B, Unref, locale parity, repo hygiene, Pytest with branch coverage).
 
@@ -73,5 +73,5 @@ When modifying `src/adb_debloat_wizard/locales/*.yml` or `src/`, run `uv run pyt
    - `find_adb()` must stay deferred so offline `--skip-dump` dry-runs work without `adb` installed.
    - Every `run_adb` / `run_adb_result` call uses an operation-specific timeout (`ADB_TIMEOUT_QUICK`, `ADB_TIMEOUT_PACKAGE`, `ADB_TIMEOUT_DUMP`).
 7. **Localization & privacy**:
-   - Never hardcode user-facing strings in `src/`; add keys to all five `src/adb_debloat_wizard/locales/*.yml` files and reference them via `t("key", ...)`.
+   - Never hardcode user-facing strings in `src/`; add keys to all six `src/adb_debloat_wizard/locales/*.yml` files and reference them via `t("key", ...)`.
    - Never commit `android_audit/`, `audits/`, `audit_result.*`, `rollback_*.json`, or `dist/`.

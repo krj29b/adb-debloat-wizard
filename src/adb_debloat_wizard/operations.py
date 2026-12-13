@@ -11,6 +11,7 @@ from adb_debloat_wizard.adb import (
     ADB_TIMEOUT_PACKAGE,
     ADB_TIMEOUT_QUICK,
     APPOPS_RESTRICT_OPS,
+    DeviceTargetError,
     HardeningOption,
     is_system_package,
     read_appop_mode,
@@ -33,6 +34,7 @@ from adb_debloat_wizard.models import (
     StandbyBucketRollbackEntry,
     UninstallUserRollbackEntry,
 )
+from adb_debloat_wizard.planner import is_potentially_critical
 from adb_debloat_wizard.recovery import RecoveryJournal
 
 
@@ -61,7 +63,7 @@ class DisableWorkflowResult:
 @dataclass(frozen=True, slots=True)
 class UninstallItemResult:
     item: SafePackageFinding
-    status: Literal["uninstalled", "irreversible", "failed", "uncertain"]
+    status: Literal["uninstalled", "irreversible", "skipped_state", "failed", "uncertain"]
     detail: str = ""
     previous_enabled_override: PackageEnabledOverride = "unknown"
     entry: RollbackEntry | None = None
@@ -218,6 +220,16 @@ def filter_reversible_uninstalls(
     skipped: list[UninstallItemResult] = []
     for item, override in failed_items:
         uid = item.profile.removeprefix("u")
+        if is_potentially_critical(item.package):
+            skipped.append(
+                UninstallItemResult(
+                    item=item,
+                    status="irreversible",
+                    detail="critical package ineligible for uninstall fallback",
+                    previous_enabled_override=override,
+                )
+            )
+            continue
         sys_check = is_system_package(adb, verified_serial, uid, item.package)
         if sys_check.status == "value" and sys_check.value is True:
             reversible.append((item, override))
@@ -233,6 +245,135 @@ def filter_reversible_uninstalls(
     return reversible, skipped
 
 
+def _verify_fallback_override(
+    adb: str,
+    serial: str,
+    uid: str,
+    item: SafePackageFinding,
+    confirmed_override: PackageEnabledOverride,
+) -> tuple[PackageEnabledOverride | None, UninstallItemResult | None]:
+    ov_state = read_package_enabled_override(adb, serial, uid, item.package)
+    if ov_state.status == "absent":
+        return None, UninstallItemResult(
+            item=item,
+            status="skipped_state",
+            detail="package not installed for profile in dumpsys",
+            previous_enabled_override=confirmed_override,
+        )
+    if ov_state.status == "unknown":
+        if confirmed_override == "unknown":
+            return "unknown", None
+        return None, UninstallItemResult(
+            item=item,
+            status="skipped_state",
+            detail=(
+                f"enabled override unreadable ({ov_state.error or 'unknown'}); "
+                f"expected {confirmed_override}"
+            ),
+            previous_enabled_override=confirmed_override,
+        )
+    if ov_state.value not in ("default", "enabled"):
+        return None, UninstallItemResult(
+            item=item,
+            status="skipped_state",
+            detail=f"enabled override changed to {ov_state.value}",
+            previous_enabled_override=confirmed_override,
+        )
+    if ov_state.value != confirmed_override:
+        return None, UninstallItemResult(
+            item=item,
+            status="skipped_state",
+            detail=f"enabled override changed from {confirmed_override} to {ov_state.value}",
+            previous_enabled_override=confirmed_override,
+        )
+    return cast(PackageEnabledOverride, ov_state.value), None
+
+
+def _verify_fallback_device_and_eligibility(
+    adb: str,
+    serial: str,
+    item: SafePackageFinding,
+    confirmed_override: PackageEnabledOverride,
+    journal: RecoveryJournal,
+) -> tuple[str | None, UninstallItemResult | None]:
+    if serial != journal.device_serial:
+        return None, UninstallItemResult(
+            item=item,
+            status="skipped_state",
+            detail=f"target device mismatch (expected {journal.device_serial}, got {serial})",
+            previous_enabled_override=confirmed_override,
+        )
+    try:
+        verified_serial = require_adb_device(adb, serial)
+    except (DeviceTargetError, RuntimeError) as exc:
+        return None, UninstallItemResult(
+            item=item,
+            status="skipped_state",
+            detail=str(exc),
+            previous_enabled_override=confirmed_override,
+        )
+
+    uid = item.profile.removeprefix("u")
+    if is_potentially_critical(item.package):
+        return None, UninstallItemResult(
+            item=item,
+            status="irreversible",
+            detail="critical package ineligible for uninstall fallback",
+            previous_enabled_override=confirmed_override,
+        )
+    sys_check = is_system_package(adb, verified_serial, uid, item.package)
+    if sys_check.status == "unknown":
+        return None, UninstallItemResult(
+            item=item,
+            status="skipped_state",
+            detail=sys_check.error or "system package status unreadable",
+            previous_enabled_override=confirmed_override,
+        )
+    if sys_check.value is not True:
+        return None, UninstallItemResult(
+            item=item,
+            status="irreversible",
+            detail="package is no longer an eligible system package",
+            previous_enabled_override=confirmed_override,
+        )
+    return verified_serial, None
+
+
+def _verify_fallback_item(
+    adb: str,
+    serial: str,
+    item: SafePackageFinding,
+    confirmed_override: PackageEnabledOverride,
+    journal: RecoveryJournal,
+) -> tuple[PackageEnabledOverride | None, UninstallItemResult | None]:
+    verified_serial, err = _verify_fallback_device_and_eligibility(
+        adb, serial, item, confirmed_override, journal
+    )
+    if err is not None:
+        return None, err
+    assert verified_serial is not None
+
+    uid = item.profile.removeprefix("u")
+    live_state = read_package_state(adb, verified_serial, uid, item.package)
+    if live_state.status == "unknown":
+        return None, UninstallItemResult(
+            item=item,
+            status="skipped_state",
+            detail=live_state.error or "package state unreadable",
+            previous_enabled_override=confirmed_override,
+        )
+    if live_state.status != "value" or live_state.value != "enabled":
+        observed = live_state.value or live_state.status
+        return None, UninstallItemResult(
+            item=item,
+            status="skipped_state",
+            detail=f"live package state changed to {observed} (expected enabled)",
+            previous_enabled_override=confirmed_override,
+        )
+
+    return _verify_fallback_override(adb, verified_serial, uid, item, confirmed_override)
+
+
 def apply_uninstall_fallback(
     adb: str,
     serial: str,
@@ -240,9 +381,15 @@ def apply_uninstall_fallback(
     journal: RecoveryJournal,
 ) -> UninstallWorkflowResult:
     """Apply reversible `pm uninstall -k --user` fallback for system packages."""
-    require_adb_device(adb, serial)
     workflow = UninstallWorkflowResult(journal=journal)
-    for item, override in items:
+    for item, confirmed_override in items:
+        verified_override, skipped = _verify_fallback_item(
+            adb, serial, item, confirmed_override, journal
+        )
+        if skipped is not None:
+            workflow.results.append(skipped)
+            continue
+        assert verified_override is not None
         uid = item.profile.removeprefix("u")
         entry = journal.execute_entry(
             adb,
@@ -250,7 +397,7 @@ def apply_uninstall_fallback(
                 package=item.package,
                 profile=item.profile,
                 previous_state="enabled",
-                previous_enabled_override=override,
+                previous_enabled_override=verified_override,
             ),
             ["shell", "pm", "uninstall", "-k", "--user", uid, item.package],
             timeout=ADB_TIMEOUT_PACKAGE,
@@ -269,7 +416,7 @@ def apply_uninstall_fallback(
                 item=item,
                 status=status,
                 detail=detail,
-                previous_enabled_override=override,
+                previous_enabled_override=verified_override,
                 entry=entry,
             )
         )

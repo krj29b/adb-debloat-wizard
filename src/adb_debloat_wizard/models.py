@@ -6,7 +6,7 @@ import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Annotated, Literal
+from typing import Annotated, Literal, Self
 from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator, model_validator
@@ -295,12 +295,48 @@ class DumpMetadata(BaseModel):
         return value
 
 
+class RestoreCheckpoint(BaseModel):
+    """Per-step progress checkpoint persisted before and after each restore write."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    total_steps: int = Field(..., ge=1)
+    completed_steps: int = Field(default=0, ge=0)
+    in_progress_step: int | None = Field(default=None, ge=0)
+
+    @model_validator(mode="after")
+    def validate_bounds(self) -> RestoreCheckpoint:
+        if self.completed_steps > self.total_steps:
+            raise ValueError("completed_steps cannot exceed total_steps")
+        if self.in_progress_step is not None and (
+            self.in_progress_step >= self.total_steps
+            or self.in_progress_step != self.completed_steps
+        ):
+            raise ValueError(
+                "in_progress_step must equal completed_steps and be less than total_steps"
+            )
+        return self
+
+
 class _RollbackEntryBase(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     entry_id: str = Field(default_factory=lambda: uuid4().hex[:12], min_length=1)
     status: EntryStatus = "completed"
     error: str | None = None
+    restore_checkpoint: RestoreCheckpoint | None = None
+
+    @model_validator(mode="after")
+    def validate_restore_checkpoint(self) -> Self:
+        if self.restore_checkpoint is not None and self.status in (
+            "pending",
+            "failed",
+            "rolled_back",
+        ):
+            raise ValueError(
+                "restore_checkpoint is only valid for active, uncertain, or conflicting entries"
+            )
+        return self
 
 
 class DisableUserRollbackEntry(_RollbackEntryBase):

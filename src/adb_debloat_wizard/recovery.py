@@ -30,6 +30,7 @@ from adb_debloat_wizard.models import (
     AppOpsRollbackEntry,
     DisableUserRollbackEntry,
     PackageEnabledOverride,
+    RestoreCheckpoint,
     RollbackEntry,
     RollbackRecord,
     SettingRollbackEntry,
@@ -50,6 +51,20 @@ type LiveObservation = Literal[
     "conflict",
     "insufficient_history",
     "unknown",
+]
+type StepObservation = Literal[
+    "matches_previous",
+    "matches_intended",
+    "matches_both",
+    "matches_intermediate",
+    "conflict",
+    "insufficient_history",
+    "unknown",
+]
+type RestoreDecision = tuple[
+    int | None,
+    Literal["run", "already_restored", "conflict", "uncertain"],
+    str,
 ]
 
 _LEGACY_TOP_KEYS = frozenset({"created_at", "device_serial", "entries"})
@@ -467,10 +482,10 @@ def _reconcile_entry(adb: str, serial: str, entry: RollbackEntry, error_hint: st
 
 
 def reconcile_record(adb: str, serial: str, record: RollbackRecord, path: Path) -> RollbackRecord:
-    """Reconcile any pending or uncertain entries against live device state."""
+    """Reconcile any pending or uncertain forward entries against live device state."""
     changed = False
     for entry in record.entries:
-        if entry.status not in ("pending", "uncertain"):
+        if entry.status not in ("pending", "uncertain") or entry.restore_checkpoint is not None:
             continue
         changed = True
         _reconcile_entry(adb, serial, entry, entry.error)
@@ -527,8 +542,23 @@ def _entry_timeout(entry: RollbackEntry) -> float:
 def _mark_restored(entry: RollbackEntry, summary: RollbackSummary, detail: str) -> None:
     entry.status = "rolled_back"
     entry.error = None
+    entry.restore_checkpoint = None
     summary.restored += 1
     summary.outcomes.append(RollbackOutcome(entry=entry, outcome="restored", detail=detail))
+
+
+def _mark_rollback_conflict(entry: RollbackEntry, summary: RollbackSummary, msg: str) -> None:
+    entry.status = "conflict"
+    entry.error = msg
+    summary.skipped_conflict += 1
+    summary.outcomes.append(RollbackOutcome(entry=entry, outcome="skipped_conflict", detail=msg))
+
+
+def _mark_rollback_uncertain(entry: RollbackEntry, summary: RollbackSummary, msg: str) -> None:
+    entry.status = "uncertain"
+    entry.error = msg
+    summary.skipped_uncertain += 1
+    summary.outcomes.append(RollbackOutcome(entry=entry, outcome="skipped_uncertain", detail=msg))
 
 
 def _mark_rollback_failed(entry: RollbackEntry, summary: RollbackSummary, msg: str) -> None:
@@ -546,63 +576,324 @@ def _is_effective_only_package(entry: RollbackEntry) -> bool:
     )
 
 
-def _run_restore_commands(
-    adb: str, serial: str, entry: RollbackEntry, summary: RollbackSummary
-) -> None:
-    try:
-        timeout = _entry_timeout(entry)
-        outs = [
-            run_adb(adb, cmd, serial=serial, timeout=timeout).strip()
-            for cmd in build_rollback_adb_commands(entry)
-        ]
-    except RuntimeError as exc:
-        _mark_rollback_failed(entry, summary, str(exc))
-        return
-
-    post_obs, post_detail = observe_entry_live_state(adb, serial, entry)
-    if post_obs in ("matches_previous", "matches_both"):
-        cmd_out = " | ".join(o for o in outs if o) or entry.action
-        detail = f"{cmd_out} ({post_detail})" if _is_effective_only_package(entry) else cmd_out
-        _mark_restored(entry, summary, detail)
-        return
-
-    msg = (
-        f"Post-rollback state unreadable ({post_detail})"
-        if post_obs == "unknown"
-        else f"Post-rollback verification failed ({post_detail})"
-    )
-    _mark_rollback_failed(entry, summary, msg)
+def _observe_uninstall_intermediate_override(
+    adb: str,
+    serial: str,
+    uid: str,
+    package: str,
+    expected: PackageEnabledOverride,
+) -> tuple[StepObservation, str]:
+    ov = read_package_enabled_override(adb, serial, uid, package)
+    if ov.status == "unknown":
+        return "unknown", ov.error or "enabled override unreadable"
+    if ov.status == "value" and ov.value == expected:
+        return "matches_previous", f"enabled (override={ov.value})"
+    if ov.status == "value" and ov.value in ("default", "enabled"):
+        return "matches_intermediate", f"enabled (override={ov.value}; override restore pending)"
+    observed = ov.value or ov.status
+    return "conflict", f"enabled (override={observed})"
 
 
-def _restore_completed_entry(
-    adb: str, serial: str, entry: RollbackEntry, summary: RollbackSummary
-) -> None:
-    obs, detail = observe_entry_live_state(adb, serial, entry)
+def _observe_uninstall_disabled_prev(
+    state: ReadState[Literal["enabled", "disabled", "uninstalled"]],
+) -> tuple[StepObservation, str]:
+    if state.status == "value" and state.value == "disabled":
+        return "matches_previous", "disabled"
+    if state.status == "value" and state.value == "enabled":
+        return "matches_intermediate", "enabled (step 1/2 verified; disable-user pending)"
+    return "conflict", state.value or state.status
+
+
+def _observe_uninstall_enabled_prev(
+    adb: str,
+    serial: str,
+    uid: str,
+    entry: UninstallUserRollbackEntry,
+    state: ReadState[Literal["enabled", "disabled", "uninstalled"]],
+) -> tuple[StepObservation, str]:
+    if state.status != "value" or state.value != "enabled":
+        return "conflict", state.value or state.status
+    if entry.previous_enabled_override in ("default", "enabled"):
+        return _observe_uninstall_intermediate_override(
+            adb, serial, uid, entry.package, entry.previous_enabled_override
+        )
+    return "matches_previous", "enabled (effective availability only; override unknown)"
+
+
+def _observe_uninstall_step_state(
+    adb: str, serial: str, entry: UninstallUserRollbackEntry
+) -> tuple[StepObservation, str]:
+    uid = entry.profile.removeprefix("u")
+    state = read_package_state(adb, serial, uid, entry.package)
+    if state.status == "unknown":
+        return "unknown", state.error or "package state unreadable"
+    if state.status == "absent" or (state.status == "value" and state.value == "uninstalled"):
+        return "matches_intended", "uninstalled"
+    if entry.previous_state == "disabled":
+        return _observe_uninstall_disabled_prev(state)
+    return _observe_uninstall_enabled_prev(adb, serial, uid, entry, state)
+
+
+def _observe_entry_for_restore(
+    adb: str, serial: str, entry: RollbackEntry, total_steps: int
+) -> tuple[StepObservation, str]:
+    if isinstance(entry, UninstallUserRollbackEntry) and total_steps > 1:
+        return _observe_uninstall_step_state(adb, serial, entry)
+    return observe_entry_live_state(adb, serial, entry)
+
+
+def _resolve_uncheckpointed_restore(obs: StepObservation, detail: str) -> RestoreDecision:
     if obs in ("matches_previous", "matches_both"):
-        _mark_restored(entry, summary, f"already at previous state ({detail})")
-        return
-
-    if obs == "conflict":
-        msg = f"Conflict: live state ({detail}) differs from both previous and intended"
-        entry.status = "conflict"
-        entry.error = msg
-        summary.skipped_conflict += 1
-        summary.outcomes.append(
-            RollbackOutcome(entry=entry, outcome="skipped_conflict", detail=msg)
+        return None, "already_restored", f"already at previous state ({detail})"
+    if obs == "matches_intended":
+        return 0, "run", ""
+    if obs in ("conflict", "matches_intermediate"):
+        return (
+            None,
+            "conflict",
+            f"Conflict: live state ({detail}) differs from both previous and intended",
         )
-        return
+    return None, "uncertain", _uncertain_reason(obs, detail)
 
+
+def _resolve_step0_checkpoint(
+    cp: RestoreCheckpoint, obs: StepObservation, detail: str, total_steps: int
+) -> RestoreDecision:
+    if obs == "matches_intended":
+        return 0, "run", ""
+    if obs == "matches_intermediate" and cp.in_progress_step == 0 and total_steps > 1:
+        return 1, "run", ""
+    return (
+        None,
+        "conflict",
+        f"Device state changed during restore gap ({detail}); preserving current state (step 1/{total_steps} unresolved)",
+    )
+
+
+def _resolve_later_checkpoint(
+    cp: RestoreCheckpoint, obs: StepObservation, detail: str, total_steps: int
+) -> RestoreDecision:
+    if obs == "matches_intermediate":
+        return cp.completed_steps, "run", ""
+    return (
+        None,
+        "conflict",
+        f"Device state changed after step {cp.completed_steps}/{total_steps} ({detail}); "
+        f"preserving current state (step {cp.completed_steps + 1}/{total_steps} unresolved)",
+    )
+
+
+def _resolve_checkpointed_restore(
+    entry: RollbackEntry,
+    cp: RestoreCheckpoint,
+    obs: StepObservation,
+    detail: str,
+    total_steps: int,
+) -> RestoreDecision:
+    if cp.total_steps != total_steps:
+        return (
+            None,
+            "uncertain",
+            f"Ambiguous restore checkpoint (expected {total_steps} steps, found {cp.total_steps})",
+        )
+    if obs in ("matches_previous", "matches_both"):
+        return None, "already_restored", f"already at previous state ({detail})"
     if obs in ("unknown", "insufficient_history"):
-        msg = _uncertain_reason(obs, detail)
-        entry.status = "uncertain"
-        entry.error = msg
-        summary.skipped_uncertain += 1
-        summary.outcomes.append(
-            RollbackOutcome(entry=entry, outcome="skipped_uncertain", detail=msg)
+        return None, "uncertain", _uncertain_reason(obs, detail)
+    if entry.status == "conflict":
+        return (
+            None,
+            "conflict",
+            entry.error
+            or f"Conflict: live state ({detail}) diverged after partial restore; manual review required",
+        )
+    if cp.completed_steps == 0:
+        return _resolve_step0_checkpoint(cp, obs, detail, total_steps)
+    return _resolve_later_checkpoint(cp, obs, detail, total_steps)
+
+
+def _handle_step_failure(
+    entry: RollbackEntry,
+    summary: RollbackSummary,
+    step_idx: int,
+    total_steps: int,
+    obs: StepObservation,
+    detail: str,
+    cmd_error: str | None,
+) -> None:
+    if obs == "unknown":
+        entry.restore_checkpoint = RestoreCheckpoint(
+            total_steps=total_steps,
+            completed_steps=step_idx,
+            in_progress_step=step_idx,
+        )
+        _mark_rollback_failed(
+            entry, summary, cmd_error or f"Post-rollback state unreadable ({detail})"
         )
         return
+    entry.restore_checkpoint = RestoreCheckpoint(
+        total_steps=total_steps,
+        completed_steps=step_idx,
+        in_progress_step=None,
+    )
+    still_at_step_input = (step_idx == 0 and obs == "matches_intended") or (
+        step_idx > 0 and obs == "matches_intermediate"
+    )
+    if still_at_step_input:
+        _mark_rollback_failed(
+            entry, summary, cmd_error or f"Post-rollback verification failed ({detail})"
+        )
+        return
+    _mark_rollback_conflict(
+        entry,
+        summary,
+        f"Conflict after restore step {step_idx + 1}/{total_steps}: live state ({detail}) unexpected; preserving current state",
+    )
 
-    _run_restore_commands(adb, serial, entry, summary)
+
+def _persist_verified_step_checkpoint(
+    entry: RollbackEntry,
+    record: RollbackRecord,
+    path: Path,
+    completed_steps: int,
+    total_steps: int,
+) -> None:
+    entry.restore_checkpoint = RestoreCheckpoint(
+        total_steps=total_steps,
+        completed_steps=completed_steps,
+        in_progress_step=None,
+    )
+    entry.status = "uncertain"
+    entry.error = (
+        f"Restore step {completed_steps}/{total_steps} verified; "
+        f"step {completed_steps + 1}/{total_steps} pending"
+    )
+    save_record_atomic(path, record)
+
+
+def _run_single_restore_step(
+    adb: str,
+    serial: str,
+    entry: RollbackEntry,
+    cmd: list[str],
+    timeout: float,
+    outs: list[str],
+    total_steps: int,
+) -> tuple[StepObservation, str, str | None]:
+    cmd_error: str | None = None
+    try:
+        out = run_adb(adb, cmd, serial=serial, timeout=timeout).strip()
+        if out:
+            outs.append(out)
+    except RuntimeError as exc:
+        cmd_error = str(exc)
+    post_obs, post_detail = _observe_entry_for_restore(adb, serial, entry, total_steps)
+    return post_obs, post_detail, cmd_error
+
+
+def _prepare_resume_checkpoint(
+    entry: RollbackEntry,
+    record: RollbackRecord,
+    path: Path,
+    start_step: int,
+    total_steps: int,
+) -> None:
+    if start_step <= 0:
+        return
+    cp = entry.restore_checkpoint
+    if cp is not None and cp.completed_steps == start_step and cp.in_progress_step is None:
+        return
+    _persist_verified_step_checkpoint(entry, record, path, start_step, total_steps)
+
+
+def _persist_in_progress_checkpoint(
+    entry: RollbackEntry,
+    record: RollbackRecord,
+    path: Path,
+    step_idx: int,
+    total_steps: int,
+) -> None:
+    entry.status = "uncertain"
+    entry.restore_checkpoint = RestoreCheckpoint(
+        total_steps=total_steps,
+        completed_steps=step_idx,
+        in_progress_step=step_idx,
+    )
+    entry.error = f"Restore step {step_idx + 1}/{total_steps} in progress"
+    save_record_atomic(path, record)
+
+
+def _execute_restore_steps(
+    adb: str,
+    serial: str,
+    entry: RollbackEntry,
+    record: RollbackRecord,
+    path: Path,
+    summary: RollbackSummary,
+    start_step: int,
+    commands: list[list[str]],
+) -> None:
+    total_steps = len(commands)
+    timeout = _entry_timeout(entry)
+    outs: list[str] = []
+
+    _prepare_resume_checkpoint(entry, record, path, start_step, total_steps)
+
+    for step_idx in range(start_step, total_steps):
+        _persist_in_progress_checkpoint(entry, record, path, step_idx, total_steps)
+        post_obs, post_detail, cmd_error = _run_single_restore_step(
+            adb, serial, entry, commands[step_idx], timeout, outs, total_steps
+        )
+        if post_obs in ("matches_previous", "matches_both"):
+            cmd_out = " | ".join(outs) or entry.action
+            detail = f"{cmd_out} ({post_detail})" if _is_effective_only_package(entry) else cmd_out
+            _mark_restored(entry, summary, detail)
+            save_record_atomic(path, record)
+            return
+        if step_idx < total_steps - 1 and post_obs == "matches_intermediate":
+            _persist_verified_step_checkpoint(entry, record, path, step_idx + 1, total_steps)
+            continue
+
+        _handle_step_failure(
+            entry, summary, step_idx, total_steps, post_obs, post_detail, cmd_error
+        )
+        save_record_atomic(path, record)
+        return
+
+
+def _restore_entry(
+    adb: str,
+    serial: str,
+    entry: RollbackEntry,
+    record: RollbackRecord,
+    path: Path,
+    summary: RollbackSummary,
+) -> None:
+    commands = build_rollback_adb_commands(entry)
+    total_steps = len(commands)
+    obs, detail = _observe_entry_for_restore(adb, serial, entry, total_steps)
+    if entry.restore_checkpoint is None:
+        start_step, decision, msg = _resolve_uncheckpointed_restore(obs, detail)
+    else:
+        start_step, decision, msg = _resolve_checkpointed_restore(
+            entry, entry.restore_checkpoint, obs, detail, total_steps
+        )
+
+    if decision == "already_restored":
+        _mark_restored(entry, summary, msg)
+        save_record_atomic(path, record)
+        return
+    if decision == "conflict":
+        _mark_rollback_conflict(entry, summary, msg)
+        save_record_atomic(path, record)
+        return
+    if decision == "uncertain":
+        _mark_rollback_uncertain(entry, summary, msg)
+        save_record_atomic(path, record)
+        return
+
+    assert start_step is not None
+    _execute_restore_steps(adb, serial, entry, record, path, summary, start_step, commands)
 
 
 def execute_rollback_record(adb: str, record: RollbackRecord, path: Path) -> RollbackSummary:
@@ -618,7 +909,7 @@ def execute_rollback_record(adb: str, record: RollbackRecord, path: Path) -> Rol
                 RollbackOutcome(entry=entry, outcome="skipped_unapplied", detail=entry.status)
             )
             continue
-        if entry.status not in ("completed", "conflict"):
+        if entry.status not in ("completed", "conflict") and entry.restore_checkpoint is None:
             summary.skipped_uncertain += 1
             summary.outcomes.append(
                 RollbackOutcome(
@@ -629,8 +920,7 @@ def execute_rollback_record(adb: str, record: RollbackRecord, path: Path) -> Rol
             )
             continue
 
-        _restore_completed_entry(adb, serial, entry, summary)
-        save_record_atomic(path, record)
+        _restore_entry(adb, serial, entry, record, path, summary)
 
     return summary
 

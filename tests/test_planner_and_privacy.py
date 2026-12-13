@@ -280,10 +280,13 @@ def test_b09_translator_loads_packaged_locales_outside_repo(
     monkeypatch.chdir(tmp_path)
     en = i18n.Translator("en")
     pl = i18n.Translator("pl")
+    es = i18n.Translator("es")
     fb = i18n.Translator("zz")
     assert en.t("cli.audit_help") != "cli.audit_help"
     assert pl.t("cli.audit_help") != "cli.audit_help"
     assert pl.t("cli.audit_help") != en.t("cli.audit_help")
+    assert es.t("cli.audit_help") != "cli.audit_help"
+    assert es.t("cli.audit_help") != en.t("cli.audit_help")
     assert fb.missing_locale is True
     assert fb.t("cli.audit_help") == en.t("cli.audit_help")
 

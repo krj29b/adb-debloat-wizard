@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -832,3 +833,430 @@ def test_r04_dumpsys_override_parsing_and_restore_commands(monkeypatch: pytest.M
         ["shell", "pm", "install-existing", "--user", "10", "com.example.app"],
         ["shell", "pm", "enable", "--user", "10", "com.example.app"],
     ]
+
+
+def _make_a301_fake_adb(
+    state: dict[str, Any],
+    commands: list[list[str]],
+) -> Callable[..., adb.AdbCommandResult]:
+    def fake_run_adb_result(
+        _adb: str, args: list[str], serial: str | None = None, timeout: float = 10.0
+    ) -> adb.AdbCommandResult:
+        if args == ["devices"]:
+            return adb.AdbCommandResult(0, "List of devices attached\nDEV1\tdevice\n", "")
+        if not state["connected"]:
+            return adb.AdbCommandResult(1, "", "error: device offline")
+        if args[:4] == ["shell", "pm", "list", "packages"]:
+            return _a301_list_packages(args, state)
+        if args[:3] == ["shell", "dumpsys", "package"]:
+            return _a301_dumpsys(args[3], state)
+        return _a301_write_command(args, state, commands)
+
+    return fake_run_adb_result
+
+
+def _a301_list_packages(args: list[str], state: dict[str, Any]) -> adb.AdbCommandResult:
+    flag, pkg = args[4], args[7]
+    if state.get("fail_list"):
+        return adb.AdbCommandResult(1, "", "error: device offline")
+    pkg_st = state["pkg_state"]
+    if (flag == "-e" and pkg_st == "enabled") or (flag == "-d" and pkg_st == "disabled"):
+        return adb.AdbCommandResult(0, f"package:{pkg}\n", "")
+    if flag == "-u" and pkg_st == "uninstalled":
+        return adb.AdbCommandResult(0, f"package:{pkg}\n", "")
+    return adb.AdbCommandResult(0, "", "")
+
+
+def _a301_dumpsys(pkg: str, state: dict[str, Any]) -> adb.AdbCommandResult:
+    if state["pkg_state"] == "uninstalled":
+        return adb.AdbCommandResult(0, f"Package [{pkg}] (1):\n  User 0: installed=false\n", "")
+    code = {"default": "0", "enabled": "1", "disabled": "3"}.get(state["override"], "0")
+    return adb.AdbCommandResult(
+        0, f"Package [{pkg}] (1):\n  User 0: installed=true enabled={code}\n", ""
+    )
+
+
+def _a301_write_command(
+    args: list[str], state: dict[str, Any], commands: list[list[str]]
+) -> adb.AdbCommandResult:
+    commands.append(args)
+    if state.get("raise_on") == args[2]:
+        raise KeyboardInterrupt("Simulated interrupt")
+    if state.get("disconnect_on") == args[2]:
+        if state.get("apply_before_disconnect"):
+            _apply_a301_mutation(args[2], state)
+        state["connected"] = False
+        return adb.AdbCommandResult(1, "", "error: device offline")
+    _apply_a301_mutation(args[2], state)
+    return adb.AdbCommandResult(0, "Success\n", "")
+
+
+def _apply_a301_mutation(op: str, state: dict[str, Any]) -> None:
+    if op == "install-existing":
+        state["pkg_state"] = "enabled"
+        state["override"] = "default"
+    elif op == "enable":
+        state["pkg_state"] = "enabled"
+        state["override"] = "enabled"
+    elif op == "disable-user":
+        state["pkg_state"] = "disabled"
+        state["override"] = "disabled"
+
+
+def test_a301_interrupted_multistep_restore_resumes_only_outstanding_step(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    i18n.set_language("en")
+    rb_file = _write_v2_record(
+        tmp_path / "rollback_a301.json",
+        "DEV1",
+        [
+            models.UninstallUserRollbackEntry(
+                package="com.example.sys",
+                profile="u0",
+                previous_state="enabled",
+                previous_enabled_override="enabled",
+                status="completed",
+            )
+        ],
+    )
+    state: dict[str, Any] = {
+        "connected": True,
+        "pkg_state": "uninstalled",
+        "override": "default",
+        "disconnect_on": "enable",
+    }
+    commands: list[list[str]] = []
+    monkeypatch.setattr(adb, "run_adb_result", _make_a301_fake_adb(state, commands))
+
+    # 1. Step 0 succeeds, step 1 disconnects -> uncertain with checkpoint(total=2, completed=1)
+    loaded = recovery.load_recovery_record(rb_file)
+    sum1 = recovery.execute_rollback_record("adb", loaded, rb_file)
+    assert sum1.failed == 1
+    assert sum1.exit_code == recovery.EXIT_ROLLBACK_INCOMPLETE
+    assert state["pkg_state"] == "enabled"
+    assert state["override"] == "default"
+
+    reloaded = recovery.load_recovery_record(rb_file)
+    entry = reloaded.entries[0]
+    assert entry.status == "uncertain"
+    assert entry.restore_checkpoint == models.RestoreCheckpoint(
+        total_steps=2, completed_steps=1, in_progress_step=1
+    )
+
+    # 2. Reconnect and retry -> runs ONLY `pm enable` (zero `install-existing`)
+    commands.clear()
+    state["connected"] = True
+    state["disconnect_on"] = None
+    sum2 = recovery.execute_rollback_record("adb", reloaded, rb_file)
+    assert sum2.restored == 1
+    assert sum2.is_complete is True
+    assert sum2.exit_code == recovery.EXIT_OK
+    assert commands == [["shell", "pm", "enable", "--user", "0", "com.example.sys"]]
+    assert state["override"] == "enabled"
+
+    reloaded2 = recovery.load_recovery_record(rb_file)
+    assert reloaded2.entries[0].status == "rolled_back"
+    assert reloaded2.entries[0].restore_checkpoint is None
+
+    # 3. Repeat successful rollback twice -> zero writes, exit 0 both times
+    for _ in range(2):
+        commands.clear()
+        again = recovery.execute_rollback_record(
+            "adb", recovery.load_recovery_record(rb_file), rb_file
+        )
+        assert commands == []
+        assert again.skipped_unapplied == 1
+        assert again.is_complete is True
+        assert again.exit_code == recovery.EXIT_OK
+
+
+def test_a301_interrupt_before_and_after_each_checkpoint_reloads_and_resumes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    i18n.set_language("en")
+
+    # (a) Interrupt during step 0 before device mutates -> reloads & runs both steps on retry
+    rb_a = _write_v2_record(
+        tmp_path / "rb_a.json",
+        "DEV1",
+        [
+            models.UninstallUserRollbackEntry(
+                package="com.example.a",
+                profile="u0",
+                previous_state="enabled",
+                previous_enabled_override="enabled",
+            )
+        ],
+    )
+    state_a: dict[str, Any] = {
+        "connected": True,
+        "pkg_state": "uninstalled",
+        "override": "default",
+        "raise_on": "install-existing",
+    }
+    cmds_a: list[list[str]] = []
+    monkeypatch.setattr(adb, "run_adb_result", _make_a301_fake_adb(state_a, cmds_a))
+    with pytest.raises(KeyboardInterrupt):
+        recovery.execute_rollback_record("adb", recovery.load_recovery_record(rb_a), rb_a)
+    rec_a = recovery.load_recovery_record(rb_a)
+    assert rec_a.entries[0].restore_checkpoint == models.RestoreCheckpoint(
+        total_steps=2, completed_steps=0, in_progress_step=0
+    )
+    cmds_a.clear()
+    state_a["raise_on"] = None
+    assert recovery.execute_rollback_record("adb", rec_a, rb_a).restored == 1
+    assert [c[2] for c in cmds_a] == ["install-existing", "enable"]
+
+    # (b) Step 0 mutated device right before post-check failed -> retry verifies step 0 & runs ONLY step 1
+    rb_b = _write_v2_record(
+        tmp_path / "rb_b.json",
+        "DEV1",
+        [
+            models.UninstallUserRollbackEntry(
+                package="com.example.b",
+                profile="u0",
+                previous_state="enabled",
+                previous_enabled_override="enabled",
+            )
+        ],
+    )
+    state_b: dict[str, Any] = {
+        "connected": True,
+        "pkg_state": "uninstalled",
+        "override": "default",
+        "disconnect_on": "install-existing",
+        "apply_before_disconnect": True,
+    }
+    cmds_b: list[list[str]] = []
+    monkeypatch.setattr(adb, "run_adb_result", _make_a301_fake_adb(state_b, cmds_b))
+    sum_b1 = recovery.execute_rollback_record("adb", recovery.load_recovery_record(rb_b), rb_b)
+    assert sum_b1.failed == 1
+    rec_b = recovery.load_recovery_record(rb_b)
+    assert rec_b.entries[0].restore_checkpoint == models.RestoreCheckpoint(
+        total_steps=2, completed_steps=0, in_progress_step=0
+    )
+    cmds_b.clear()
+    state_b["connected"] = True
+    state_b["disconnect_on"] = None
+    assert recovery.execute_rollback_record("adb", rec_b, rb_b).restored == 1
+    assert [c[2] for c in cmds_b] == ["enable"]
+
+    # (c) Verified step-0 checkpoint on previous_state="disabled" -> retry runs ONLY `disable-user`
+    rb_c = _write_v2_record(
+        tmp_path / "rb_c.json",
+        "DEV1",
+        [
+            models.UninstallUserRollbackEntry(
+                package="com.example.c",
+                profile="u0",
+                previous_state="disabled",
+                previous_enabled_override="unknown",
+                status="uncertain",
+                restore_checkpoint=models.RestoreCheckpoint(
+                    total_steps=2, completed_steps=1, in_progress_step=None
+                ),
+            )
+        ],
+    )
+    state_c: dict[str, Any] = {"connected": True, "pkg_state": "enabled", "override": "default"}
+    cmds_c: list[list[str]] = []
+    monkeypatch.setattr(adb, "run_adb_result", _make_a301_fake_adb(state_c, cmds_c))
+    sum_c = recovery.execute_rollback_record("adb", recovery.load_recovery_record(rb_c), rb_c)
+    assert sum_c.restored == 1
+    assert [c[2] for c in cmds_c] == ["disable-user"]
+    assert state_c["pkg_state"] == "disabled"
+
+
+def test_a301_unrelated_user_change_or_ambiguous_history_issues_zero_writes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    i18n.set_language("en")
+    # Checkpoint validation rejects inconsistent bounds/statuses
+    with pytest.raises(ValidationError, match="completed_steps"):
+        models.RestoreCheckpoint(total_steps=2, completed_steps=3)
+    with pytest.raises(ValidationError, match="in_progress_step"):
+        models.RestoreCheckpoint(total_steps=2, completed_steps=1, in_progress_step=0)
+    with pytest.raises(ValidationError, match="restore_checkpoint"):
+        models.UninstallUserRollbackEntry(
+            package="com.example.x",
+            profile="u0",
+            status="rolled_back",
+            restore_checkpoint=models.RestoreCheckpoint(total_steps=2, completed_steps=1),
+        )
+
+    commands: list[list[str]] = []
+    state: dict[str, Any] = {"connected": True, "pkg_state": "enabled", "override": "default"}
+    monkeypatch.setattr(adb, "run_adb_result", _make_a301_fake_adb(state, commands))
+
+    # 1. No checkpoint + intermediate state -> conflict, zero writes
+    rb_no_cp = _write_v2_record(
+        tmp_path / "rb_no_cp.json",
+        "DEV1",
+        [
+            models.UninstallUserRollbackEntry(
+                package="com.example.x",
+                profile="u0",
+                previous_state="enabled",
+                previous_enabled_override="enabled",
+            )
+        ],
+    )
+    s1 = recovery.execute_rollback_record("adb", recovery.load_recovery_record(rb_no_cp), rb_no_cp)
+    assert commands == []
+    assert s1.skipped_conflict == 1
+    assert s1.exit_code == recovery.EXIT_ROLLBACK_INCOMPLETE
+
+    # 2. Checkpointed 1/2 + device changed to disabled during gap -> conflict, zero writes
+    state["pkg_state"] = "disabled"
+    rb_drift = _write_v2_record(
+        tmp_path / "rb_drift.json",
+        "DEV1",
+        [
+            models.UninstallUserRollbackEntry(
+                package="com.example.x",
+                profile="u0",
+                previous_state="enabled",
+                previous_enabled_override="enabled",
+                status="uncertain",
+                restore_checkpoint=models.RestoreCheckpoint(total_steps=2, completed_steps=1),
+            )
+        ],
+    )
+    s2 = recovery.execute_rollback_record("adb", recovery.load_recovery_record(rb_drift), rb_drift)
+    assert commands == []
+    assert s2.skipped_conflict == 1
+    assert recovery.load_recovery_record(rb_drift).entries[0].status == "conflict"
+
+    # 3. Ambiguous checkpoint total_steps mismatch -> uncertain, zero writes
+    state["pkg_state"] = "enabled"
+    rb_amb = _write_v2_record(
+        tmp_path / "rb_amb.json",
+        "DEV1",
+        [
+            models.UninstallUserRollbackEntry(
+                package="com.example.x",
+                profile="u0",
+                previous_state="enabled",
+                previous_enabled_override="enabled",
+                status="uncertain",
+                restore_checkpoint=models.RestoreCheckpoint(total_steps=3, completed_steps=1),
+            )
+        ],
+    )
+    s3 = recovery.execute_rollback_record("adb", recovery.load_recovery_record(rb_amb), rb_amb)
+    assert commands == []
+    assert s3.skipped_uncertain == 1
+    assert s3.exit_code == recovery.EXIT_ROLLBACK_INCOMPLETE
+
+
+def test_a303_offline_rollback_preview_distinguishes_all_entry_states_without_adb(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    i18n.set_language("en")
+    monkeypatch.setattr(
+        adb,
+        "run_adb_result",
+        lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("ADB must not be called")),
+    )
+    monkeypatch.setattr(
+        cli,
+        "find_adb",
+        lambda: (_ for _ in ()).throw(AssertionError("find_adb must not be called")),
+    )
+
+    mixed_path = _write_v2_record(
+        tmp_path / "rollback_mixed.json",
+        "DEV1",
+        [
+            models.DisableUserRollbackEntry(
+                package="com.example.completed", profile="u0", status="completed"
+            ),
+            models.DisableUserRollbackEntry(
+                package="com.example.pending", profile="u0", status="pending"
+            ),
+            models.UninstallUserRollbackEntry(
+                package="com.example.checkpointed",
+                profile="u0",
+                previous_state="enabled",
+                previous_enabled_override="enabled",
+                status="uncertain",
+                error="Restore step 1/2 verified",
+                restore_checkpoint=models.RestoreCheckpoint(total_steps=2, completed_steps=1),
+            ),
+            models.DisableUserRollbackEntry(
+                package="com.example.uncertain",
+                profile="u0",
+                status="uncertain",
+                error="device offline",
+            ),
+            models.DisableUserRollbackEntry(
+                package="com.example.conflict",
+                profile="u0",
+                status="conflict",
+                error="user changed",
+            ),
+            models.DisableUserRollbackEntry(
+                package="com.example.failed", profile="u0", status="failed"
+            ),
+            models.DisableUserRollbackEntry(
+                package="com.example.done", profile="u0", status="rolled_back"
+            ),
+            models.SettingRollbackEntry(
+                namespace="global",
+                key="wifi_scan_always_enabled",
+                previous_present=True,
+                previous_value="1",
+                intended_value=None,
+                intended_value_unavailable=True,
+                status="completed",
+            ),
+        ],
+    )
+    before_bytes = mixed_path.read_bytes()
+    cli.run_rollback(mixed_path, dry_run=True)
+    out = capsys.readouterr().out
+    assert mixed_path.read_bytes() == before_bytes
+    assert not recovery.legacy_v1_backup_path(mixed_path).exists()
+
+    assert "OFFLINE PREVIEW" in out
+    assert "CANDIDATE" in out
+    assert "adb -s DEV1 shell pm enable --user 0 com.example.completed" in out
+    assert "NO WRITE (failed)" in out
+    assert "NO WRITE (rolled_back)" in out
+    assert "CANNOT AUTO-RESTORE" in out
+    assert "wifi_scan_always_enabled" in out
+    assert "settings put global wifi_scan_always_enabled" not in out
+    assert "NEEDS RECONCILIATION" in out
+    assert "CHECKPOINTED (1/2)" in out
+    assert "NEEDS LIVE CHECK / REVIEW" in out
+    assert "CONFLICT — MANUAL REVIEW" in out
+    assert "pm install-existing --user 0 com.example.checkpointed" not in out
+    assert "pm enable --user 0 com.example.pending" not in out
+
+    # Legacy v1 file with missing intended setting value also previews safely without touching disk
+    legacy_path = tmp_path / "rollback_legacy_v1.json"
+    legacy_path.write_text(
+        json.dumps(
+            {
+                "created_at": "2026-12-13T10:00:00+00:00",
+                "device_serial": "DEV1",
+                "entries": [
+                    {
+                        "action": "setting_put",
+                        "namespace": "global",
+                        "key": "ble_scan_always_enabled",
+                        "previous_value": "1",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    legacy_bytes = legacy_path.read_bytes()
+    cli.run_rollback(legacy_path, dry_run=True)
+    legacy_out = capsys.readouterr().out
+    assert legacy_path.read_bytes() == legacy_bytes
+    assert not recovery.legacy_v1_backup_path(legacy_path).exists()
+    assert "CANNOT AUTO-RESTORE" in legacy_out
+    assert "settings put global ble_scan_always_enabled" not in legacy_out
