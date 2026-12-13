@@ -1,0 +1,56 @@
+language: en
+active_agent: codex
+
+agents:
+  claude:
+    command: ["claude", "-p", "--tools", "", "--output-format", "json"]
+    input_mode: stdin
+    output_mode: stdout
+    stdout_envelope_key: result
+    timeout_seconds: 300
+
+  codex:
+    command: ["codex", "exec", "--sandbox", "read-only", "--skip-git-repo-check", "--ephemeral", "-o", "{output_file}", "-"]
+    input_mode: stdin
+    output_mode: file
+    timeout_seconds: 300
+
+  agy:
+    command:
+      - "agy"
+      - "--sandbox"
+      - "--disable-slash-commands"
+      - "--output-format"
+      - "json"
+      - "--json-schema"
+      - "{schema_file}"
+      - "--print-timeout"
+      - "300s"
+      - "--print"
+      - "Read the file prompt.md in the current directory and follow all instructions inside it. Return ONLY the requested raw JSON."
+    input_mode: file
+    output_mode: stdout
+    stdout_envelope_key: response
+    timeout_seconds: 240
+
+  opencode:
+    command:
+      - "opencode"
+      - "run"
+      - "--archived"
+      - "--file"
+      - "{prompt_file}"
+      - "Follow all instructions in the attached prompt.md file. Return ONLY the requested raw JSON."
+    input_mode: file
+    output_mode: stdout
+    timeout_seconds: 300
+    env:
+      NO_COLOR: "1"
+
+  custom_local:
+    command: ["my-cli", "--input", "{prompt_file}", "--out", "{output_file}"]
+    input_mode: file
+    output_mode: file
+    timeout_seconds: 180
+    env:
+      NO_COLOR: "1"

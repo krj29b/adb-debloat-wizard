@@ -1,0 +1,16 @@
+[project]
+name = "adb-debloat-wizard"
+version = "0.1.0"
+description = "Interactive Android ADB privacy/bloatware audit and safe debloat wizard with pluggable AI CLI agents, Pydantic anti-hallucination validation, and one-command rollback."
+readme = "README.md"
+authors = [
+    { name = "krj29b", email = "krj29b@gmail.com" },
+]
+requires-python = ">=3.12"
+dependencies = [
+    "pydantic>=2.10",
+    "pyyaml>=6.0",
+    "rich>=13.9",
+    "questionary>=2.0",
+]
+keywords = ["android", "adb", "debloat", "privacy", "audit", "ai-agent", "shelter"]

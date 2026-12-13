@@ -1,0 +1,17 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+
+# Virtual environments
+.venv
+
+# Local Android audit dumps, reports, and rollback logs (contain device info)
+android_audit/
+audits/
+audit_result.json
+audit_result.md
+rollback_*.json
