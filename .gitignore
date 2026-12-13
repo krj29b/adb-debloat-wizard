@@ -7,8 +7,9 @@ wheels/
 *.egg-info
 .coverage
 
-# Virtual environments
+# Virtual environments & test artifacts
 .venv
+.coverage
 
 # Local Android audit dumps, reports, and rollback logs (contain device info)
 android_audit/

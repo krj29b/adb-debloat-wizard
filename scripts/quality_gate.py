@@ -65,7 +65,7 @@ def _radon_gate() -> GateResult:
     name = "Radon Cyclomatic Complexity Gate (Grade A/B only)"
     t0 = time.monotonic()
     proc = subprocess.run(
-        ["uv", "run", "radon", "cc", "wizard.py", "scripts", "-j"],
+        ["uv", "run", "radon", "cc", "src", "wizard.py", "scripts", "-j"],
         cwd=ROOT,
         check=False,
         capture_output=True,
@@ -93,19 +93,20 @@ def _radon_gate() -> GateResult:
     )
 
 
-def _collect_t_keys(wizard_path: Path) -> set[str]:
-    tree = ast.parse(wizard_path.read_text(encoding="utf-8"), filename=str(wizard_path))
+def _collect_t_keys(source_dir: Path) -> set[str]:
     keys: set[str] = set()
-    for node in ast.walk(tree):
-        if (
-            isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Name)
-            and node.func.id == "t"
-            and node.args
-            and isinstance(node.args[0], ast.Constant)
-            and isinstance(node.args[0].value, str)
-        ):
-            keys.add(node.args[0].value)
+    for py_file in sorted(source_dir.rglob("*.py")):
+        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id == "t"
+                and node.args
+                and isinstance(node.args[0], ast.Constant)
+                and isinstance(node.args[0].value, str)
+            ):
+                keys.add(node.args[0].value)
     return keys
 
 
@@ -124,10 +125,10 @@ def _check_locale_parity(locales_dir: Path) -> tuple[list[str], int, int]:
         if extra:
             errors.append(f"{locale_path.name}: extra keys not in en.yml: {extra}")
 
-    used_keys = _collect_t_keys(ROOT / "wizard.py")
+    used_keys = _collect_t_keys(ROOT / "src")
     missing_in_en = sorted(used_keys - en_keys)
     if missing_in_en:
-        errors.append(f"wizard.py references t() keys missing from en.yml: {missing_in_en}")
+        errors.append(f"src/ references t() keys missing from en.yml: {missing_in_en}")
 
     return errors, len(en_keys), len(used_keys)
 
@@ -170,15 +171,17 @@ def _locale_and_hygiene_gate() -> GateResult:
 STATIC_STEPS: tuple[GateStep, ...] = (
     _command(
         "Ruff Format Check",
-        ["uv", "run", "ruff", "format", "--check", "wizard.py", "tests", "scripts"],
+        ["uv", "run", "ruff", "format", "--check", "src", "tests", "scripts", "wizard.py"],
     ),
     _command(
         "Ruff Lint & McCabe Complexity (<=10)",
-        ["uv", "run", "ruff", "check", "wizard.py", "tests", "scripts"],
+        ["uv", "run", "ruff", "check", "src", "tests", "scripts", "wizard.py"],
     ),
     _command("Pyright Type Check", ["uv", "run", "pyright"]),
     GateStep("Radon Cyclomatic Complexity Gate (Grade A/B only)", _radon_gate),
-    _command("Unref Dead Code Check", ["uv", "run", "unref", "wizard.py", "tests", "scripts"]),
+    _command(
+        "Unref Dead Code Check", ["uv", "run", "unref", "src", "tests", "scripts", "wizard.py"]
+    ),
     GateStep("Locale Parity & Repo Hygiene Gate", _locale_and_hygiene_gate),
 )
 
@@ -186,7 +189,7 @@ PYTEST_CMD: tuple[str, ...] = (
     "uv",
     "run",
     "pytest",
-    "--cov=wizard",
+    "--cov=adb_debloat_wizard",
     "--cov-report=term-missing",
 )
 

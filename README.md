@@ -82,7 +82,7 @@ uv run wizard.py audit [OPTIONS]
 | :--- | :--- | :--- |
 | `--lang LANG` | From `config.yml` (`en`) | Override UI and report language. |
 | `--config PATH` | `config.yml` | Path to agent & language configuration file. |
-| `--prompt PATH` | `prompt.md` | Path to base audit instructions file. |
+| `--prompt PATH` | Bundled `prompt.md` (or `./prompt.md` if present) | Path to base audit instructions file. |
 | `--agent NAME` | `active_agent` in `config.yml` | Override which configured agent to run. |
 | `--skip-dump DIR` | `None` | Skip ADB dump and read existing dump files from `DIR`. |
 | `--retries N` | `1` | Number of retry attempts if Pydantic/dump validation fails. |
@@ -166,7 +166,7 @@ To add a new language:
 
 ## Prompt Customization (`prompt.md`)
 
-`prompt.md` contains the base audit rules and tasks (leftover data from uninstalled apps, cross-profile duplicates between `u0` and Shelter `u10`, OEM/carrier bloatware & telemetry, and unjustified background services). At runtime, `wizard.py` appends the dump files, the strict JSON Schema, and the target report language instruction.
+The default audit instructions are bundled inside the package at `src/adb_debloat_wizard/prompt.md` (covering leftover data from uninstalled apps, cross-profile duplicates between `u0` and Shelter `u10`, OEM/carrier bloatware & telemetry, and unjustified background services). To customize it, either place a `prompt.md` in your working directory or pass `--prompt path/to/custom.md`. At runtime, the wizard appends the dump files, the strict JSON Schema, and the target report language instruction.
 
 ---
 
@@ -178,6 +178,22 @@ To add a new language:
 ---
 
 ## Development & Quality Gate
+
+### Project Structure
+
+```text
+src/adb_debloat_wizard/
+├── __init__.py   # Package metadata
+├── adb.py        # ADB device discovery & read-only state dump
+├── agent.py      # AI CLI runner, prompt assembly & retry loop
+├── cli.py        # 6-step CLI, Markdown/Rich tables, disable & rollback
+├── i18n.py       # YAML locale loader & --lang detection
+├── models.py     # Pydantic v2 models & anti-hallucination verification
+└── prompt.md     # Bundled default audit prompt
+wizard.py         # Standalone PEP 723 launcher (delegates to adb_debloat_wizard.cli)
+```
+
+You can invoke the CLI either via `uv run wizard.py ...` or via the installed script `uv run adb-debloat-wizard ...`.
 
 Run the full local quality gate (matching `.github/workflows/ci.yml`):
 
@@ -192,5 +208,5 @@ uv run python scripts/quality_gate.py
 - **Pyright Type Check** (`pyright` in `standard` mode)
 - **Radon Cyclomatic Complexity** (`radon cc` — Grade A/B only)
 - **Unref Dead Code Check** (`unref`)
-- **Locale Parity & Repo Hygiene** — verifies 100% key parity across `locales/*.yml`, checks all `t(...)` keys in `wizard.py` exist in `locales/en.yml`, and ensures no sensitive audit/rollback files are tracked in Git
-- **Pytest Offline Suite** (`pytest --cov=wizard` with branch coverage)
+- **Locale Parity & Repo Hygiene** — verifies 100% key parity across `locales/*.yml`, checks all `t(...)` keys in `src/` exist in `locales/en.yml`, and ensures no sensitive audit/rollback files are tracked in Git
+- **Pytest Offline Suite** (`pytest --cov=adb_debloat_wizard` with branch coverage)
