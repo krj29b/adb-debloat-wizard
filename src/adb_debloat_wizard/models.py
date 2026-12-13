@@ -7,16 +7,36 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Literal
 
-from pydantic import BaseModel, Field, ValidationInfo, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, model_validator
 
 
-class AgentConfig(BaseModel):
+class CliAgentConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal["cli"] = "cli"
     command: list[str] = Field(..., min_length=1)
     input_mode: Literal["stdin", "file", "arg"] = "stdin"
     output_mode: Literal["stdout", "file"] = "stdout"
     stdout_envelope_key: str | None = None
     timeout_seconds: int = Field(default=300, ge=10, le=3600)
     env: dict[str, str] = Field(default_factory=dict)
+
+
+class ApiAgentConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal["openai_compat", "anthropic", "gemini"]
+    model: str = Field(..., min_length=1)
+    base_url: str | None = None
+    api_key_env: str | None = None
+    temperature: float = Field(default=0.0, ge=0.0, le=2.0)
+    max_tokens: int = Field(default=8192, ge=256, le=200_000)
+    timeout_seconds: int = Field(default=180, ge=10, le=3600)
+    structured_output: bool = True
+    extra_headers: dict[str, str] = Field(default_factory=dict)
+
+
+type AgentConfig = CliAgentConfig | ApiAgentConfig
 
 
 class WrapperConfig(BaseModel):

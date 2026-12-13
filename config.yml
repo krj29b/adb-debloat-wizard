@@ -54,3 +54,28 @@ agents:
     timeout_seconds: 180
     env:
       NO_COLOR: "1"
+
+  openai:
+    kind: openai_compat
+    model: gpt-4.1-mini
+    api_key_env: OPENAI_API_KEY
+    timeout_seconds: 180
+
+  anthropic:
+    kind: anthropic
+    model: claude-sonnet-4-5
+    api_key_env: ANTHROPIC_API_KEY
+    timeout_seconds: 180
+
+  gemini:
+    kind: gemini
+    model: gemini-2.5-pro
+    api_key_env: GEMINI_API_KEY
+    timeout_seconds: 180
+
+  ollama:
+    kind: openai_compat
+    base_url: http://localhost:11434/v1
+    model: llama3.3
+    api_key_env: null
+    timeout_seconds: 300

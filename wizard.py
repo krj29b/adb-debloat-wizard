@@ -1,6 +1,7 @@
 # /// script
 # requires-python = ">=3.12"
 # dependencies = [
+#   "httpx>=0.28",
 #   "pydantic>=2.10",
 #   "pyyaml>=6.0",
 #   "rich>=13.9",

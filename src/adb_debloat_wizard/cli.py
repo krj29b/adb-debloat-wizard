@@ -17,6 +17,7 @@ from adb_debloat_wizard.adb import dump_android_state, find_adb, run_adb, wait_f
 from adb_debloat_wizard.agent import run_agent_with_retry
 from adb_debloat_wizard.i18n import console, detect_initial_language, set_language, t
 from adb_debloat_wizard.models import (
+    ApiAgentConfig,
     AuditReport,
     PackageFinding,
     RollbackEntry,
@@ -243,6 +244,7 @@ def parse_args() -> argparse.Namespace:
     )
     p_audit.add_argument("--prompt", type=Path, default=None, help=t("cli.prompt_help"))
     p_audit.add_argument("--agent", type=str, default=None, help=t("cli.agent_help"))
+    p_audit.add_argument("--model", type=str, default=None, help=t("cli.model_help"))
     p_audit.add_argument("--skip-dump", type=Path, default=None, help=t("cli.skip_dump_help"))
     p_audit.add_argument("--retries", type=int, default=1, help=t("cli.retries_help"))
     p_audit.add_argument("--dry-run", action="store_true", help=t("cli.dry_run_audit_help"))
@@ -286,9 +288,13 @@ def main() -> None:
         audit_dir = Path("audits") / f"audit_{ts}"
         dump_android_state(adb, serial, audit_dir)
 
+    agent_cfg = cfg.agents[agent_name]
+    if args.model and isinstance(agent_cfg, ApiAgentConfig):
+        agent_cfg = agent_cfg.model_copy(update={"model": args.model})
+
     report = run_agent_with_retry(
         agent_name=agent_name,
-        agent_cfg=cfg.agents[agent_name],
+        agent_cfg=agent_cfg,
         base_prompt=args.prompt,
         audit_dir=audit_dir,
         retries=args.retries,

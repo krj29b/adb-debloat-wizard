@@ -16,7 +16,8 @@ from pydantic import ValidationError
 from rich.panel import Panel
 
 from adb_debloat_wizard.i18n import console, get_translator, t
-from adb_debloat_wizard.models import AgentConfig, AuditReport
+from adb_debloat_wizard.llm_api import call_llm_api
+from adb_debloat_wizard.models import AgentConfig, ApiAgentConfig, AuditReport, CliAgentConfig
 
 AUDIT_FILE_PATTERNS = (
     "users_ids.txt",
@@ -102,7 +103,7 @@ def extract_json_payload(raw_text: str, envelope_key: str | None = None) -> str:
 
 def _build_agent_command(
     binary: str,
-    agent: AgentConfig,
+    agent: CliAgentConfig,
     prompt: str,
     prompt_file: Path,
     output_file: Path,
@@ -124,7 +125,7 @@ def _build_agent_command(
     return cmd
 
 
-def run_agent_once(agent: AgentConfig, prompt: str, audit_dir: Path) -> AuditReport:
+def _run_cli_agent_once(agent: CliAgentConfig, prompt: str, audit_dir: Path) -> AuditReport:
     binary = shutil.which(agent.command[0])
     if not binary:
         raise FileNotFoundError(t("errors.agent_binary_not_found", binary=agent.command[0]))
@@ -177,6 +178,14 @@ def run_agent_once(agent: AgentConfig, prompt: str, audit_dir: Path) -> AuditRep
 
         payload = extract_json_payload(raw_output, agent.stdout_envelope_key)
         return AuditReport.model_validate_json(payload, context={"audit_dir": audit_dir})
+
+
+def run_agent_once(agent: AgentConfig, prompt: str, audit_dir: Path) -> AuditReport:
+    if isinstance(agent, ApiAgentConfig):
+        raw_output = call_llm_api(agent, prompt)
+        payload = extract_json_payload(raw_output)
+        return AuditReport.model_validate_json(payload, context={"audit_dir": audit_dir})
+    return _run_cli_agent_once(agent, prompt, audit_dir)
 
 
 def run_agent_with_retry(

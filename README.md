@@ -5,7 +5,7 @@ Interactive Android ADB privacy/bloatware audit and debloat wizard powered by pl
 ## Features
 
 - **Read-only ADB state dump**: Collects installed, enabled, disabled, third-party, and uninstalled packages per Android user profile (`u0`, `u10`, etc.) along with active background services (`running_services.txt`).
-- **Pluggable AI CLI agents**: Works with `codex`, `claude`, `agy`, `opencode`, or any custom local CLI configured in `config.yml`.
+- **Pluggable AI backends (CLI + Direct LLM APIs)**: Works with CLI agents (`codex`, `claude`, `agy`, `opencode`, `custom_local`) or direct HTTP APIs (`openai_compat` for OpenAI/OpenRouter/Ollama/vLLM, `anthropic`, and `gemini`) configured in `config.yml`.
 - **Anti-hallucination validation**: Every `(profile, package)` returned by the AI is verified against the actual dump files (`packages_*.txt` and `running_services.txt`). `safe_to_disable` entries are schema-locked to `risk: "low"`, and validation errors trigger automatic retries with error feedback.
 - **Safety-first interactive selection**: Displays categorized findings (`safe_to_disable`, `move_to_shelter`, `manual_review`) in terminal tables. Only `safe_to_disable` packages are offered for disabling, and packages matching critical tokens (e.g., `systemui`, `webview`, `launcher`, `telephony`, `permissioncontroller`, `keychain`, `biometrics`, `com.google.android.gms`, `com.google.android.gsf`, `com.android.settings`) are unchecked by default with an explicit warning.
 - **Automatic rollback snapshots**: Every disable run saves a timestamped `rollback_<YYYYMMDD_HHMMSS>.json` file so you can re-enable packages in one command.
@@ -15,11 +15,11 @@ Interactive Android ADB privacy/bloatware audit and debloat wizard powered by pl
 
 ## Requirements
 
-- **Python 3.12+** and [`uv`](https://docs.astral.sh/uv/) (dependencies are declared inline via PEP 723 in `wizard.py`: `pydantic`, `pyyaml`, `rich`, `questionary` — `uv` installs them automatically on first run).
+- **Python 3.12+** and [`uv`](https://docs.astral.sh/uv/) (dependencies are declared inline via PEP 723 in `wizard.py`: `httpx`, `pydantic`, `pyyaml`, `rich`, `questionary` — `uv` installs them automatically on first run).
 - **Android Platform-Tools (`adb` in `PATH`)** — required only when dumping from a live device, disabling packages, or running `rollback`. Offline dry-runs with `--skip-dump` and `--dry-run` work without `adb`.
   - On Windows: `winget install --id Google.PlatformTools -e`
 - **Android device setup** (for live runs): Enable **USB Debugging** in Developer Options, connect via USB in **File Transfer** mode, and accept the RSA debugging prompt on the phone.
-- **At least one AI CLI agent** installed and authenticated (matching an entry in `config.yml`).
+- **At least one AI backend**: Either an authenticated CLI agent in `PATH` or an API key environment variable (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`) / local OpenAI-compatible server (e.g., Ollama).
 
 ---
 
@@ -84,6 +84,7 @@ uv run wizard.py audit [OPTIONS]
 | `--config PATH` | `config.yml` | Path to agent & language configuration file. |
 | `--prompt PATH` | Bundled `prompt.md` (or `./prompt.md` if present) | Path to base audit instructions file. |
 | `--agent NAME` | `active_agent` in `config.yml` | Override which configured agent to run. |
+| `--model NAME` | From agent config | Override the model for direct LLM API agents (e.g., `gpt-4.1`, `claude-sonnet-4-5`). |
 | `--skip-dump DIR` | `None` | Skip ADB dump and read existing dump files from `DIR`. |
 | `--retries N` | `1` | Number of retry attempts if Pydantic/dump validation fails. |
 | `--dry-run` | `False` | Print `adb shell pm disable-user` commands instead of executing them. |
@@ -133,10 +134,11 @@ agents:
     timeout_seconds: 300
 ```
 
-### Agent Configuration Fields
+### CLI Agent Fields (`kind: cli`, default)
 
 | Field | Values / Default | Description |
 | :--- | :--- | :--- |
+| `kind` | `"cli"` (default) | Optional for backwards compatibility with CLI agents. |
 | `command` | `list[str]` (required) | Executable and arguments. Supports placeholders: `{prompt_file}`, `{output_file}`, `{schema_file}`, `{prompt}`. |
 | `input_mode` | `"stdin"` \| `"file"` \| `"arg"` (default: `"stdin"`) | How the prompt is passed to the agent. Prefer `stdin` or `file` over `arg` to avoid hitting Windows' ~32 KB command-line length limit on large dumps. |
 | `output_mode` | `"stdout"` \| `"file"` (default: `"stdout"`) | Whether the agent writes its response to stdout or to `{output_file}`. |
@@ -144,7 +146,37 @@ agents:
 | `timeout_seconds` | `10`–`3600` (default: `300`) | Subprocess timeout in seconds. |
 | `env` | `dict[str, str]` (default: `{}`) | Extra environment variables passed to the agent process (e.g., `NO_COLOR: "1"`). |
 
-Preconfigured entries in `config.yml` include `claude`, `codex`, `agy`, `opencode`, and a `custom_local` template.
+### Direct LLM API Fields (`kind: openai_compat | anthropic | gemini`)
+
+```yaml
+agents:
+  openai:
+    kind: openai_compat
+    model: gpt-4.1-mini
+    api_key_env: OPENAI_API_KEY
+
+  ollama:
+    kind: openai_compat
+    base_url: http://localhost:11434/v1
+    model: llama3.3
+    api_key_env: null
+```
+
+| Field | Values / Default | Description |
+| :--- | :--- | :--- |
+| `kind` | `"openai_compat"` \| `"anthropic"` \| `"gemini"` | Provider wire format (`openai_compat` works with OpenAI, OpenRouter, Ollama, LM Studio, vLLM, Groq, etc.). |
+| `model` | `str` (required) | Model identifier (overridable via `--model`). |
+| `base_url` | `str \| null` (default: provider URL) | Override API endpoint (e.g., `http://localhost:11434/v1` for Ollama). |
+| `api_key_env` | `str \| null` (default: `null`) | Environment variable name holding the API key (`null` for keyless local servers). Literal `api_key` fields are intentionally rejected to prevent accidental commits. |
+| `temperature` | `0.0`–`2.0` (default: `0.0`) | Sampling temperature. |
+| `max_tokens` | `256`–`200000` (default: `8192`) | Maximum output tokens. |
+| `timeout_seconds` | `10`–`3600` (default: `180`) | HTTP request timeout in seconds. |
+| `structured_output` | `bool` (default: `true`) | Requests JSON response mode when supported by the provider. |
+| `extra_headers` | `dict[str, str]` (default: `{}`) | Optional extra HTTP headers (e.g., OpenRouter `HTTP-Referer` / `X-Title`). |
+
+Preconfigured entries in `config.yml` include CLI agents (`claude`, `codex`, `agy`, `opencode`, `custom_local`) and API agents (`openai`, `anthropic`, `gemini`, `ollama`).
+
+> **Privacy note for cloud APIs**: Cloud LLM APIs receive your device's package list and running services for analysis. To keep all audit data strictly on-device, use a local `ollama` / `openai_compat` endpoint or `custom_local` CLI agent.
 
 ---
 
@@ -188,6 +220,7 @@ src/adb_debloat_wizard/
 ├── agent.py      # AI CLI runner, prompt assembly & retry loop
 ├── cli.py        # 6-step CLI, Markdown/Rich tables, disable & rollback
 ├── i18n.py       # YAML locale loader & --lang detection
+├── llm_api.py    # Direct HTTP LLM API clients (OpenAI-compat, Anthropic, Gemini)
 ├── models.py     # Pydantic v2 models & anti-hallucination verification
 └── prompt.md     # Bundled default audit prompt
 wizard.py         # Standalone PEP 723 launcher (delegates to adb_debloat_wizard.cli)
