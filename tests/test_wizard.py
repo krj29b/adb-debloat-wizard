@@ -192,14 +192,14 @@ def test_run_rollback_dry_run_reads_rollback_json(
     record = models.RollbackRecord(
         created_at="2026-12-13T08:00:00+00:00",
         device_serial="emulator-5554",
-        entries=[models.RollbackEntry(package="com.example.bloat", profile="u0")],
+        entries=[models.DisableUserRollbackEntry(package="com.example.bloat", profile="u0")],
     )
     rb_file.write_text(record.model_dump_json(indent=2), encoding="utf-8")
 
     i18n.set_language("en")
     cli.run_rollback(rb_file, dry_run=True)
     captured = capsys.readouterr()
-    assert "adb shell pm enable --user 0 com.example.bloat" in captured.out
+    assert "adb -s emulator-5554 shell pm enable --user 0 com.example.bloat" in captured.out
 
 
 def test_config_yml_validates_against_wrapper_config() -> None:
@@ -283,30 +283,31 @@ def test_dump_android_state_phase1_readonly_dumps(
     i18n.set_language("en")
     called_args: list[list[str]] = []
 
-    def fake_run_adb(
-        _adb: str, args: list[str], serial: str | None = None, check: bool = True
-    ) -> str:
+    responses: dict[str, str] = {
+        "shell pm list users": (
+            "Users:\n\tUserInfo{0:Owner:c13} running\n\tUserInfo{10:Work:30} running\n"
+        ),
+        "shell pm list packages -e --user 0": "package:com.example.bloat\n",
+        "shell dumpsys activity services": "  * ServiceRecord{123 u0 com.example.bloat/.Svc}\n",
+        "shell dumpsys device_policy": (
+            "  Admin: ComponentInfo{com.example.mdm/.AdminReceiver}\n  unrelated line\n"
+        ),
+        "shell settings get secure enabled_accessibility_services": "com.example.a11y/.MyA11yService\n",
+        "shell settings get global private_dns_mode": "hostname\n",
+        "shell cmd appops query-op --user 0 SYSTEM_ALERT_WINDOW allow": "com.example.overlay\n",
+    }
+
+    def fake_run_adb_result(
+        _adb: str, args: list[str], serial: str | None = None, timeout: float = 10.0
+    ) -> adb.AdbCommandResult:
         assert serial == "emulator-5554"
-        assert check in (True, False)
+        assert timeout > 0
         called_args.append(args)
         cmd = " ".join(args)
-        if cmd == "shell pm list users":
-            return "Users:\n\tUserInfo{0:Owner:c13} running\n\tUserInfo{10:Work:30} running\n"
-        if cmd.startswith("shell pm list packages -e --user 0"):
-            return "package:com.example.bloat\n"
-        if cmd == "shell dumpsys activity services":
-            return "  * ServiceRecord{123 u0 com.example.bloat/.Svc}\n"
-        if cmd == "shell dumpsys device_policy":
-            return "  Admin: ComponentInfo{com.example.mdm/.AdminReceiver}\n  unrelated line\n"
-        if cmd == "shell settings get secure enabled_accessibility_services":
-            return "com.example.a11y/.MyA11yService\n"
-        if cmd == "shell settings get global private_dns_mode":
-            return "hostname\n"
-        if cmd == "shell cmd appops query-op --user 0 SYSTEM_ALERT_WINDOW allow":
-            return "com.example.overlay\n"
-        return ""
+        default_out = "null\n" if cmd.startswith("shell settings get ") else ""
+        return adb.AdbCommandResult(0, responses.get(cmd, default_out), "")
 
-    monkeypatch.setattr(adb, "run_adb", fake_run_adb)
+    monkeypatch.setattr(adb, "run_adb_result", fake_run_adb_result)
     out_dir = adb.dump_android_state("adb", "emulator-5554", tmp_path / "audit_out")
 
     # Verify strictly read-only ADB invocations
@@ -327,6 +328,7 @@ def test_dump_android_state_phase1_readonly_dumps(
     privacy = (out_dir / "privacy_settings.txt").read_text(encoding="utf-8")
     assert "global.private_dns_mode=hostname" in privacy
     assert "global.wifi_scan_always_enabled=null" in privacy
+    assert (out_dir / "dump_meta.json").is_file()
 
     bundle = agent.load_audit_bundle(out_dir)
     assert '<file name="device_admins.txt">' in bundle
@@ -335,31 +337,36 @@ def test_dump_android_state_phase1_readonly_dumps(
 
 
 def test_appop_and_standby_parsers_and_rollback_args(monkeypatch: pytest.MonkeyPatch) -> None:
-    def fake_run_adb(
-        _adb: str, args: list[str], serial: str | None = None, check: bool = True
-    ) -> str:
+    def fake_run_adb_result(
+        _adb: str, args: list[str], serial: str | None = None, timeout: float = 10.0
+    ) -> adb.AdbCommandResult:
         assert serial == "emu"
-        assert check is False
+        assert timeout > 0
         cmd = " ".join(args)
         if "appops get" in cmd and "READ_CLIPBOARD" in cmd:
-            return "Uid mode: allow\nREAD_CLIPBOARD: allow; time=+1m\n"
+            return adb.AdbCommandResult(0, "Uid mode: allow\nREAD_CLIPBOARD: allow; time=+1m\n", "")
         if "appops get" in cmd:
-            return "No operations.\n"
+            return adb.AdbCommandResult(0, "No operations.\n", "")
         if "get-standby-bucket" in cmd and "com.example.rare" in cmd:
-            return "40\n"
-        return "20\n"
+            return adb.AdbCommandResult(0, "40\n", "")
+        return adb.AdbCommandResult(0, "20\n", "")
 
-    monkeypatch.setattr(adb, "run_adb", fake_run_adb)
-    assert adb.get_appop_mode("adb", "emu", "0", "com.example.app", "READ_CLIPBOARD") == "allow"
-    assert (
-        adb.get_appop_mode("adb", "emu", "0", "com.example.app", "RUN_IN_BACKGROUND") == "default"
+    monkeypatch.setattr(adb, "run_adb_result", fake_run_adb_result)
+    assert adb.read_appop_mode(
+        "adb", "emu", "0", "com.example.app", "READ_CLIPBOARD"
+    ) == adb.ReadState(status="value", value="allow")
+    assert adb.read_appop_mode(
+        "adb", "emu", "0", "com.example.app", "RUN_IN_BACKGROUND"
+    ) == adb.ReadState(status="value", value="default")
+    assert adb.read_standby_bucket("adb", "emu", "0", "com.example.rare") == adb.ReadState(
+        status="value", value="rare"
     )
-    assert adb.get_standby_bucket("adb", "emu", "0", "com.example.rare") == "rare"
-    assert adb.get_standby_bucket("adb", "emu", "0", "com.example.app") == "working_set"
+    assert adb.read_standby_bucket("adb", "emu", "0", "com.example.app") == adb.ReadState(
+        status="value", value="working_set"
+    )
 
-    legacy = models.RollbackEntry.model_validate({"package": "com.example.old", "profile": "u0"})
-    assert legacy.action == "disable_user"
-    assert adb.build_rollback_adb_args(legacy) == [
+    disable_entry = models.DisableUserRollbackEntry(package="com.example.old", profile="u0")
+    assert adb.build_rollback_adb_args(disable_entry) == [
         "shell",
         "pm",
         "enable",
@@ -368,12 +375,11 @@ def test_appop_and_standby_parsers_and_rollback_args(monkeypatch: pytest.MonkeyP
         "com.example.old",
     ]
 
-    op_entry = models.RollbackEntry(
-        action="appops_set",
+    op_entry = models.AppOpsRollbackEntry(
         package="com.example.app",
         profile="u0",
         op="READ_CLIPBOARD",
-        previous_value="allow",
+        previous_mode="allow",
     )
     assert adb.build_rollback_adb_args(op_entry) == [
         "shell",
@@ -387,11 +393,10 @@ def test_appop_and_standby_parsers_and_rollback_args(monkeypatch: pytest.MonkeyP
         "allow",
     ]
 
-    bucket_entry = models.RollbackEntry(
-        action="standby_bucket",
+    bucket_entry = models.StandbyBucketRollbackEntry(
         package="com.example.app",
         profile="u10",
-        previous_value="working_set",
+        previous_bucket="working_set",
     )
     assert adb.build_rollback_adb_args(bucket_entry) == [
         "shell",
@@ -427,28 +432,32 @@ def test_execute_restrict_and_typed_rollback_dry_run(
         created_at="2026-12-13T09:00:00+00:00",
         device_serial="emulator-5554",
         entries=[
-            models.RollbackEntry(package="com.example.bloat", profile="u0"),
-            models.RollbackEntry(
-                action="appops_set",
+            models.DisableUserRollbackEntry(package="com.example.bloat", profile="u0"),
+            models.AppOpsRollbackEntry(
                 package="com.example.chat",
                 profile="u0",
                 op="READ_CLIPBOARD",
-                previous_value="allow",
+                previous_mode="allow",
             ),
-            models.RollbackEntry(
-                action="standby_bucket",
+            models.StandbyBucketRollbackEntry(
                 package="com.example.chat",
                 profile="u0",
-                previous_value="working_set",
+                previous_bucket="working_set",
             ),
         ],
     )
     rb_file.write_text(record.model_dump_json(indent=2), encoding="utf-8")
     cli.run_rollback(rb_file, dry_run=True)
     rb_out = capsys.readouterr().out
-    assert "adb shell pm enable --user 0 com.example.bloat" in rb_out
-    assert "adb shell cmd appops set --user 0 com.example.chat READ_CLIPBOARD allow" in rb_out
-    assert "adb shell am set-standby-bucket --user 0 com.example.chat working_set" in rb_out
+    assert "adb -s emulator-5554 shell pm enable --user 0 com.example.bloat" in rb_out
+    assert (
+        "adb -s emulator-5554 shell cmd appops set --user 0 com.example.chat READ_CLIPBOARD allow"
+        in rb_out
+    )
+    assert (
+        "adb -s emulator-5554 shell am set-standby-bucket --user 0 com.example.chat working_set"
+        in rb_out
+    )
 
 
 def test_phase3_hardening_dry_run_and_rollback_args(
@@ -465,9 +474,7 @@ def test_phase3_hardening_dry_run_and_rollback_args(
     assert "adb shell settings put global wifi_scan_always_enabled 0" in out
     assert "adb shell settings put global ble_scan_always_enabled 0" in out
 
-    uninstall_entry = models.RollbackEntry(
-        action="uninstall_user", package="com.oem.stub", profile="u0"
-    )
+    uninstall_entry = models.UninstallUserRollbackEntry(package="com.oem.stub", profile="u0")
     assert adb.build_rollback_adb_args(uninstall_entry) == [
         "shell",
         "pm",
@@ -477,10 +484,10 @@ def test_phase3_hardening_dry_run_and_rollback_args(
         "com.oem.stub",
     ]
 
-    put_entry = models.RollbackEntry(
-        action="setting_put",
+    put_entry = models.SettingRollbackEntry(
         namespace="global",
         key="wifi_scan_always_enabled",
+        previous_present=True,
         previous_value="1",
     )
     assert adb.build_rollback_adb_args(put_entry) == [
@@ -492,11 +499,11 @@ def test_phase3_hardening_dry_run_and_rollback_args(
         "1",
     ]
 
-    del_entry = models.RollbackEntry(
-        action="setting_put",
+    del_entry = models.SettingRollbackEntry(
         namespace="global",
         key="private_dns_specifier",
-        previous_value="null",
+        previous_present=False,
+        previous_value=None,
     )
     assert adb.build_rollback_adb_args(del_entry) == [
         "shell",

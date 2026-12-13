@@ -154,7 +154,7 @@ def _locale_and_hygiene_gate() -> GateResult:
     """Verify 100% locale key parity, t() key coverage, and no tracked sensitive files."""
     name = "Locale Parity & Repo Hygiene Gate"
     t0 = time.monotonic()
-    locales_dir = ROOT / "locales"
+    locales_dir = ROOT / "src" / "adb_debloat_wizard" / "locales"
     locale_errors, en_count, used_count = _check_locale_parity(locales_dir)
     errors = [*locale_errors, *_check_git_hygiene()]
 

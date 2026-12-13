@@ -47,3 +47,30 @@ jobs:
           uv run wizard.py --lang pl --help
           uv run wizard.py audit --help
           uv run wizard.py rollback --help
+
+      - name: Clean-wheel locale smoke check
+        shell: python
+        run: |
+          import shutil, subprocess, tempfile
+          from pathlib import Path
+
+          with tempfile.TemporaryDirectory() as tmp:
+              tmp_path = Path(tmp)
+              dist_dir = tmp_path / "dist"
+              venv_dir = tmp_path / "venv"
+              subprocess.run(["uv", "build", "--wheel", "--out-dir", str(dist_dir)], check=True)
+              wheel = next(dist_dir.glob("*.whl"))
+              subprocess.run(["uv", "venv", str(venv_dir)], check=True)
+              py = venv_dir / ("Scripts/python.exe" if (venv_dir / "Scripts/python.exe").exists() else "bin/python")
+              subprocess.run(["uv", "pip", "install", "--python", str(py), str(wheel)], check=True)
+              exe = venv_dir / ("Scripts/adb-debloat-wizard.exe" if (venv_dir / "Scripts/adb-debloat-wizard.exe").exists() else "bin/adb-debloat-wizard")
+
+              en_out = subprocess.run([str(exe), "--help"], cwd=tmp_path, check=True, capture_output=True, text=True, encoding="utf-8").stdout
+              pl_out = subprocess.run([str(exe), "--lang", "pl", "--help"], cwd=tmp_path, check=True, capture_output=True, text=True, encoding="utf-8").stdout
+              fb_out = subprocess.run([str(exe), "--lang", "zz", "--help"], cwd=tmp_path, check=True, capture_output=True, text=True, encoding="utf-8").stdout
+
+              assert "cli.audit_help" not in en_out
+              assert "Run the full audit wizard" in en_out
+              assert "cli.audit_help" not in pl_out
+              assert "Uruchom" in pl_out
+              assert "Run the full audit wizard" in fb_out

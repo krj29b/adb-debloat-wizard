@@ -1,21 +1,101 @@
-"""ADB device discovery and read-only Android state dumping."""
+"""ADB device discovery, strict state readers, and read-only Android state dumping."""
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 import shutil
 import subprocess
 import sys
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Literal
+from typing import Literal, cast
 
 import questionary
 from rich.panel import Panel
 
 from adb_debloat_wizard.i18n import console, t
-from adb_debloat_wizard.models import RollbackEntry
+from adb_debloat_wizard.models import (
+    AppOpMode,
+    AppOpsRollbackEntry,
+    DisableUserRollbackEntry,
+    DumpMetadata,
+    RollbackEntry,
+    SettingNamespace,
+    SettingRollbackEntry,
+    StandbyBucket,
+    StandbyBucketRollbackEntry,
+    UninstallUserRollbackEntry,
+)
+
+ADB_TIMEOUT_QUICK = 10.0
+ADB_TIMEOUT_PACKAGE = 30.0
+ADB_TIMEOUT_DUMP = 60.0
+
+_ERROR_MARKERS = (
+    "securityexception",
+    "permission denial",
+    "error:",
+    "exception:",
+    "unknown command",
+    "invalid namespace",
+    "cmd: can't find service",
+    "failure [",
+)
+
+VALID_APPOP_MODES: frozenset[str] = frozenset({"allow", "ignore", "deny", "default", "foreground"})
+
+STANDBY_BUCKET_CODES: dict[str, StandbyBucket] = {
+    "5": "exempted",
+    "10": "active",
+    "20": "working_set",
+    "30": "frequent",
+    "40": "rare",
+    "45": "restricted",
+}
+VALID_STANDBY_BUCKETS: frozenset[str] = frozenset(STANDBY_BUCKET_CODES.values())
+
+
+class AdbTimeoutError(RuntimeError):
+    """Raised when an ADB subprocess exceeds its operation timeout."""
+
+
+class DeviceTargetError(RuntimeError):
+    """Raised when a required target device is missing, unauthorized, or mismatched."""
+
+
+@dataclass(frozen=True, slots=True)
+class AdbCommandResult:
+    returncode: int
+    stdout: str
+    stderr: str
+    timed_out: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class ReadState[T]:
+    """Tri-state observation distinguishing a verified value, confirmed absence, or unknown."""
+
+    status: Literal["value", "absent", "unknown"]
+    value: T | None = None
+    error: str | None = None
+
+
+def _coerce_output(raw: str | bytes | None) -> str:
+    if raw is None:
+        return ""
+    if isinstance(raw, bytes):
+        return raw.decode("utf-8", errors="replace")
+    return raw
+
+
+def _looks_like_adb_error(text: str) -> bool:
+    low = text.strip().lower()
+    return any(marker in low for marker in _ERROR_MARKERS)
 
 
 def find_adb() -> str:
@@ -26,36 +106,82 @@ def find_adb() -> str:
     return adb
 
 
-def run_adb(adb: str, args: list[str], serial: str | None = None, check: bool = True) -> str:
+def run_adb_result(
+    adb: str,
+    args: list[str],
+    serial: str | None = None,
+    timeout: float = ADB_TIMEOUT_QUICK,
+) -> AdbCommandResult:
     cmd = [adb]
     if serial:
         cmd.extend(["-s", serial])
     cmd.extend(args)
 
-    proc = subprocess.run(
-        cmd,
-        check=False,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        shell=False,
-    )
-    if check and proc.returncode != 0:
-        raise RuntimeError(
-            f"ADB error ({' '.join(args)}): {proc.stderr.strip() or proc.stdout.strip()}"
+    try:
+        proc = subprocess.run(
+            cmd,
+            check=False,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            shell=False,
         )
-    return proc.stdout
+        return AdbCommandResult(
+            returncode=proc.returncode,
+            stdout=proc.stdout,
+            stderr=proc.stderr,
+            timed_out=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        return AdbCommandResult(
+            returncode=-1,
+            stdout=_coerce_output(exc.stdout),
+            stderr=f"ADB command timed out after {timeout:.0f}s: {' '.join(args)}",
+            timed_out=True,
+        )
+
+
+def run_adb(
+    adb: str,
+    args: list[str],
+    serial: str | None = None,
+    check: bool = True,
+    timeout: float = ADB_TIMEOUT_QUICK,
+) -> str:
+    res = run_adb_result(adb, args, serial=serial, timeout=timeout)
+    if res.timed_out:
+        raise AdbTimeoutError(res.stderr)
+    if check and res.returncode != 0:
+        raise RuntimeError(
+            f"ADB error ({' '.join(args)}): {res.stderr.strip() or res.stdout.strip()}"
+        )
+    return res.stdout
 
 
 def list_adb_devices(adb: str) -> list[tuple[str, str]]:
-    out = run_adb(adb, ["devices"], check=True)
+    out = run_adb(adb, ["devices"], check=True, timeout=ADB_TIMEOUT_QUICK)
     devices: list[tuple[str, str]] = []
     for line in out.splitlines()[1:]:
         parts = line.strip().split()
         if len(parts) >= 2:
             devices.append((parts[0], parts[1]))
     return devices
+
+
+def require_adb_device(adb: str, required_serial: str) -> str:
+    """Ensure the exact required device serial is connected and authorized."""
+    if not required_serial.strip():
+        raise DeviceTargetError(t("errors.missing_device_serial"))
+    devices = list_adb_devices(adb)
+    for serial, state in devices:
+        if serial == required_serial and state == "device":
+            return serial
+    attached = ", ".join(f"{serial} ({state})" for serial, state in devices) or "none"
+    raise DeviceTargetError(
+        t("errors.target_device_unavailable", serial=required_serial, devices=attached)
+    )
 
 
 def _choose_ready_device(ready: list[str], status: object) -> str:
@@ -78,10 +204,45 @@ def _filtered_adb_devices(adb: str, preferred_serial: str | None) -> list[tuple[
     return devices
 
 
-def wait_for_adb_device(adb: str, preferred_serial: str | None = None) -> str:
+def _check_wait_timeout(
+    started: float,
+    max_wait_seconds: float | None,
+    preferred_serial: str | None,
+    devices: list[tuple[str, str]],
+) -> None:
+    if max_wait_seconds is None or (time.monotonic() - started) < max_wait_seconds:
+        return
+    attached = ", ".join(f"{s} ({st})" for s, st in devices) or "none"
+    raise DeviceTargetError(
+        t(
+            "errors.target_device_unavailable",
+            serial=preferred_serial or "<any>",
+            devices=attached,
+        )
+    )
+
+
+def _update_wait_status(
+    status: object,
+    devices: list[tuple[str, str]],
+    announced_state: str | None,
+) -> str:
+    unauthorized = any(state == "unauthorized" for _, state in devices)
+    next_state = "unauthorized" if unauthorized else "empty"
+    if announced_state != next_state and hasattr(status, "update"):
+        status.update(t("step1.unauthorized" if unauthorized else "step1.no_device"))  # type: ignore[attr-defined]
+    return next_state
+
+
+def wait_for_adb_device(
+    adb: str,
+    preferred_serial: str | None = None,
+    max_wait_seconds: float | None = None,
+) -> str:
     console.print(Panel.fit(t("step1.panel")))
 
     announced_state: str | None = None
+    started = time.monotonic()
     with console.status(t("step1.waiting"), spinner="dots") as status:
         while True:
             devices = _filtered_adb_devices(adb, preferred_serial)
@@ -89,30 +250,72 @@ def wait_for_adb_device(adb: str, preferred_serial: str | None = None) -> str:
             if ready:
                 return _choose_ready_device(ready, status)
 
-            unauthorized = any(state == "unauthorized" for _, state in devices)
-            next_state = "unauthorized" if unauthorized else "empty"
-            if announced_state != next_state:
-                status.update(t("step1.unauthorized" if unauthorized else "step1.no_device"))
-                announced_state = next_state
-
+            _check_wait_timeout(started, max_wait_seconds, preferred_serial, devices)
+            announced_state = _update_wait_status(status, devices, announced_state)
             time.sleep(1.5)
 
 
-def _dump_profile_packages(adb: str, serial: str, uid: str, out_dir: Path) -> int:
+def compute_profile_package_fingerprint(
+    enabled: Sequence[str],
+    disabled: Sequence[str],
+    all_uninstalled: Sequence[str],
+) -> str:
+    canonical = json.dumps(
+        {
+            "enabled": sorted(enabled),
+            "disabled": sorted(disabled),
+            "all_uninstalled": sorted(all_uninstalled),
+        },
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def compute_live_profile_fingerprint(adb: str, serial: str, uid: str) -> str | None:
+    """Query live package lists for a profile and compute its canonical sha256 digest."""
+    buckets: dict[str, list[str]] = {}
+    for flag, name in (("-e", "enabled"), ("-d", "disabled"), ("-u", "all_uninstalled")):
+        res = run_adb_result(
+            adb,
+            ["shell", "pm", "list", "packages", flag, "--user", uid],
+            serial=serial,
+            timeout=ADB_TIMEOUT_PACKAGE,
+        )
+        if res.timed_out or res.returncode != 0 or _looks_like_adb_error(res.stderr or res.stdout):
+            return None
+        buckets[name] = sorted(
+            line.strip() for line in res.stdout.replace("\r", "").splitlines() if line.strip()
+        )
+    return compute_profile_package_fingerprint(
+        buckets["enabled"], buckets["disabled"], buckets["all_uninstalled"]
+    )
+
+
+def _dump_profile_packages(adb: str, serial: str, uid: str, out_dir: Path) -> tuple[int, str]:
     total_for_uid = 0
+    captured: dict[str, list[str]] = {}
     for flag, suffix in (
         ("-e", "enabled"),
         ("-3", "3rdparty"),
         ("-d", "disabled"),
         ("-u", "all_uninstalled"),
     ):
-        raw = run_adb(adb, ["shell", "pm", "list", "packages", flag, "--user", uid], serial=serial)
+        raw = run_adb(
+            adb,
+            ["shell", "pm", "list", "packages", flag, "--user", uid],
+            serial=serial,
+            timeout=ADB_TIMEOUT_PACKAGE,
+        )
         lines = sorted(line.strip() for line in raw.replace("\r", "").splitlines() if line.strip())
         total_for_uid += len(lines)
+        captured[suffix] = lines
         (out_dir / f"packages_u{uid}_{suffix}.txt").write_text(
             "\n".join(lines) + ("\n" if lines else ""), encoding="utf-8"
         )
-    return total_for_uid
+    fingerprint = compute_profile_package_fingerprint(
+        captured["enabled"], captured["disabled"], captured["all_uninstalled"]
+    )
+    return total_for_uid, fingerprint
 
 
 SPECIAL_APPOPS = (
@@ -121,7 +324,7 @@ SPECIAL_APPOPS = (
     "REQUEST_INSTALL_PACKAGES",
 )
 
-PRIVACY_SETTINGS = (
+PRIVACY_SETTINGS: tuple[tuple[SettingNamespace, str], ...] = (
     ("global", "private_dns_mode"),
     ("global", "private_dns_specifier"),
     ("global", "wifi_scan_always_enabled"),
@@ -133,17 +336,72 @@ PRIVACY_SETTINGS = (
 DEVICE_ADMIN_LINE_RE = re.compile(r"(?:ComponentInfo\{[^}]+\}|Device Owner:|Profile Owner:)")
 
 
-def read_setting(adb: str, serial: str, namespace: str, key: str) -> str:
-    raw = run_adb(adb, ["shell", "settings", "get", namespace, key], serial=serial, check=False)
-    value = raw.replace("\r", "").strip()
-    return value or "null"
+def _confirm_empty_setting(
+    adb: str, serial: str, namespace: SettingNamespace, key: str
+) -> ReadState[str]:
+    list_res = run_adb_result(
+        adb,
+        ["shell", "settings", "list", namespace],
+        serial=serial,
+        timeout=ADB_TIMEOUT_QUICK,
+    )
+    if list_res.timed_out or list_res.returncode != 0 or _looks_like_adb_error(list_res.stderr):
+        return ReadState(status="unknown", error=list_res.stderr.strip() or "settings list failed")
+    target_prefix = f"{key}="
+    for line in list_res.stdout.replace("\r", "").splitlines():
+        if line == target_prefix:
+            return ReadState(status="value", value="")
+    return ReadState(status="unknown", error="Ambiguous empty setting output")
+
+
+def _adb_read_failure(res: AdbCommandResult, empty_msg: str) -> str | None:
+    if res.timed_out or res.returncode != 0 or res.stderr.strip():
+        return res.stderr.strip() or res.stdout.strip() or f"exit={res.returncode}"
+    if res.stdout == "":
+        return empty_msg
+    return None
+
+
+def read_setting_state(
+    adb: str, serial: str, namespace: SettingNamespace, key: str
+) -> ReadState[str]:
+    """Strictly read an Android setting, distinguishing value, confirmed absence, and unknown."""
+    res = run_adb_result(
+        adb,
+        ["shell", "settings", "get", namespace, key],
+        serial=serial,
+        timeout=ADB_TIMEOUT_QUICK,
+    )
+    failure = _adb_read_failure(res, "Empty output from settings get")
+    if failure is not None:
+        return ReadState(status="unknown", error=failure)
+
+    val = res.stdout.replace("\r", "")
+    if val.endswith("\n"):
+        val = val[:-1]
+
+    if _looks_like_adb_error(val):
+        return ReadState(status="unknown", error=val.strip())
+    if val == "null":
+        return ReadState(status="absent", value=None)
+    if val == "":
+        return _confirm_empty_setting(adb, serial, namespace, key)
+    return ReadState(status="value", value=val)
+
+
+def _format_setting_for_dump(state: ReadState[str]) -> str:
+    if state.status == "value" and state.value is not None:
+        return state.value
+    if state.status == "absent":
+        return "null"
+    return "<unreadable>"
 
 
 @dataclass(frozen=True, slots=True)
 class HardeningOption:
     id: str
     label_key: str
-    settings: tuple[tuple[Literal["global", "secure", "system"], str, str], ...]
+    settings: tuple[tuple[SettingNamespace, str, str], ...]
 
 
 HARDENING_OPTIONS: tuple[HardeningOption, ...] = (
@@ -179,7 +437,10 @@ HARDENING_OPTIONS: tuple[HardeningOption, ...] = (
 
 
 def _dump_device_admins(adb: str, serial: str, out_dir: Path) -> None:
-    raw = run_adb(adb, ["shell", "dumpsys", "device_policy"], serial=serial, check=False)
+    res = run_adb_result(
+        adb, ["shell", "dumpsys", "device_policy"], serial=serial, timeout=ADB_TIMEOUT_DUMP
+    )
+    raw = res.stdout if not res.timed_out else ""
     lines = sorted(
         {
             line.strip()
@@ -193,27 +454,42 @@ def _dump_device_admins(adb: str, serial: str, out_dir: Path) -> None:
 
 
 def _dump_special_access(adb: str, serial: str, user_ids: list[str], out_dir: Path) -> None:
+    a11y = _format_setting_for_dump(
+        read_setting_state(adb, serial, "secure", "enabled_accessibility_services")
+    )
+    notif = _format_setting_for_dump(
+        read_setting_state(adb, serial, "secure", "enabled_notification_listeners")
+    )
     sections = [
-        f"enabled_accessibility_services={read_setting(adb, serial, 'secure', 'enabled_accessibility_services')}",
-        f"enabled_notification_listeners={read_setting(adb, serial, 'secure', 'enabled_notification_listeners')}",
+        f"enabled_accessibility_services={a11y}",
+        f"enabled_notification_listeners={notif}",
     ]
     for uid in user_ids:
         for op in SPECIAL_APPOPS:
-            raw = run_adb(
+            res = run_adb_result(
                 adb,
                 ["shell", "cmd", "appops", "query-op", "--user", uid, op, "allow"],
                 serial=serial,
-                check=False,
+                timeout=ADB_TIMEOUT_QUICK,
             )
-            pkgs = sorted(
-                line.strip() for line in raw.replace("\r", "").splitlines() if line.strip()
+            pkgs = (
+                sorted(
+                    line.strip()
+                    for line in res.stdout.replace("\r", "").splitlines()
+                    if line.strip()
+                )
+                if not res.timed_out and res.returncode == 0
+                else []
             )
             sections.append(f"u{uid} {op} allow={','.join(pkgs) if pkgs else 'none'}")
     (out_dir / "special_access.txt").write_text("\n".join(sections) + "\n", encoding="utf-8")
 
 
 def _dump_privacy_settings(adb: str, serial: str, out_dir: Path) -> None:
-    lines = [f"{ns}.{key}={read_setting(adb, serial, ns, key)}" for ns, key in PRIVACY_SETTINGS]
+    lines = [
+        f"{ns}.{key}={_format_setting_for_dump(read_setting_state(adb, serial, ns, key))}"
+        for ns, key in PRIVACY_SETTINGS
+    ]
     (out_dir / "privacy_settings.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
@@ -223,79 +499,174 @@ APPOPS_RESTRICT_OPS = (
     "READ_CLIPBOARD",
 )
 
-STANDBY_BUCKET_CODES: dict[str, str] = {
-    "5": "exempted",
-    "10": "active",
-    "20": "working_set",
-    "30": "frequent",
-    "40": "rare",
-    "45": "restricted",
-}
 
-APPOP_MODE_RE = re.compile(r"\b(allow|ignore|deny|default|foreground)\b")
+def _parse_appop_output(text: str, op: str) -> ReadState[AppOpMode]:
+    if not text:
+        return ReadState(status="unknown", error="Empty output from appops get")
+    if _looks_like_adb_error(text):
+        return ReadState(status="unknown", error=text)
+    if text == "No operations.":
+        return ReadState(status="value", value="default")
+
+    op_match = re.search(rf"(?im)^{re.escape(op)}:\s*([a-z0-9_]+)\b", text)
+    uid_match = re.search(r"(?im)^Uid mode:\s*([a-z0-9_]+)\b", text)
+    match = op_match or uid_match
+    if match and match.group(1).lower() in VALID_APPOP_MODES:
+        return ReadState(status="value", value=cast(AppOpMode, match.group(1).lower()))
+    return ReadState(status="unknown", error=f"Unrecognized appops output: {text[:120]}")
 
 
-def get_appop_mode(adb: str, serial: str, uid: str, package: str, op: str) -> str:
-    raw = run_adb(
+def read_appop_mode(adb: str, serial: str, uid: str, package: str, op: str) -> ReadState[AppOpMode]:
+    """Read an AppOp mode strictly; never invent 'default' on failure or unfamiliar output."""
+    res = run_adb_result(
         adb,
         ["shell", "cmd", "appops", "get", "--user", uid, package, op],
         serial=serial,
-        check=False,
+        timeout=ADB_TIMEOUT_QUICK,
     )
-    match = APPOP_MODE_RE.search(raw.lower())
-    return match.group(1) if match else "default"
+    failure = _adb_read_failure(res, "Empty output from appops get")
+    if failure is not None:
+        return ReadState(status="unknown", error=failure)
+    return _parse_appop_output(res.stdout.replace("\r", "").strip(), op)
 
 
-def get_standby_bucket(adb: str, serial: str, uid: str, package: str) -> str:
-    raw = run_adb(
+def read_standby_bucket(adb: str, serial: str, uid: str, package: str) -> ReadState[StandbyBucket]:
+    """Read a package's standby bucket strictly; never invent 'active' on failure."""
+    res = run_adb_result(
         adb,
         ["shell", "am", "get-standby-bucket", "--user", uid, package],
         serial=serial,
-        check=False,
+        timeout=ADB_TIMEOUT_QUICK,
     )
-    token = raw.replace("\r", "").strip().lower()
+    if res.timed_out or res.returncode != 0 or res.stderr.strip():
+        return ReadState(
+            status="unknown",
+            error=res.stderr.strip() or res.stdout.strip() or f"exit={res.returncode}",
+        )
+
+    token = res.stdout.replace("\r", "").strip().lower()
+    if not token:
+        return ReadState(status="unknown", error="Empty output from get-standby-bucket")
+    if _looks_like_adb_error(token):
+        return ReadState(status="unknown", error=token)
     if token in STANDBY_BUCKET_CODES:
-        return STANDBY_BUCKET_CODES[token]
-    if token in STANDBY_BUCKET_CODES.values():
-        return token
-    return "active"
+        return ReadState(status="value", value=STANDBY_BUCKET_CODES[token])
+    if token in VALID_STANDBY_BUCKETS:
+        return ReadState(status="value", value=cast(StandbyBucket, token))
+    return ReadState(status="unknown", error=f"Unrecognized standby bucket: {token[:80]}")
 
 
-def _setting_rollback_args(entry: RollbackEntry) -> list[str]:
-    assert entry.namespace is not None and entry.key is not None
-    if entry.previous_value in (None, "", "null"):
-        return ["shell", "settings", "delete", entry.namespace, entry.key]
-    return ["shell", "settings", "put", entry.namespace, entry.key, entry.previous_value]
+def _query_package_in_list(adb: str, serial: str, uid: str, flag: str, package: str) -> bool | None:
+    res = run_adb_result(
+        adb,
+        ["shell", "pm", "list", "packages", flag, "--user", uid, package],
+        serial=serial,
+        timeout=ADB_TIMEOUT_PACKAGE,
+    )
+    if res.timed_out or res.returncode != 0 or _looks_like_adb_error(res.stderr or res.stdout):
+        return None
+    target_line = f"package:{package}"
+    return any(line.strip() == target_line for line in res.stdout.replace("\r", "").splitlines())
+
+
+def read_package_state(
+    adb: str, serial: str, uid: str, package: str
+) -> ReadState[Literal["enabled", "disabled", "uninstalled"]]:
+    """Determine live per-profile package state without merging lists."""
+    for flag, state in (("-e", "enabled"), ("-d", "disabled"), ("-u", "uninstalled")):
+        found = _query_package_in_list(adb, serial, uid, flag, package)
+        if found is None:
+            return ReadState(status="unknown", error=f"Failed querying package list ({flag})")
+        if found:
+            return ReadState(
+                status="value",
+                value=cast(Literal["enabled", "disabled", "uninstalled"], state),
+            )
+    return ReadState(status="absent", value=None)
+
+
+def is_system_package(adb: str, serial: str, uid: str, package: str) -> ReadState[bool]:
+    """Check whether a package is a system package (so pm install-existing can restore it)."""
+    found = _query_package_in_list(adb, serial, uid, "-s", package)
+    if found is None:
+        return ReadState(status="unknown", error="Failed querying system package status")
+    return ReadState(status="value", value=found)
 
 
 def build_rollback_adb_args(entry: RollbackEntry) -> list[str]:
-    uid = entry.profile.removeprefix("u")
-    if entry.action == "uninstall_user":
-        return ["shell", "pm", "install-existing", "--user", uid, entry.package]
-    if entry.action == "appops_set" and entry.op:
-        mode = entry.previous_value or "default"
-        return ["shell", "cmd", "appops", "set", "--user", uid, entry.package, entry.op, mode]
-    if entry.action == "standby_bucket":
-        bucket = entry.previous_value or "active"
-        return ["shell", "am", "set-standby-bucket", "--user", uid, entry.package, bucket]
-    if entry.action == "setting_put" and entry.namespace and entry.key:
-        return _setting_rollback_args(entry)
-    return ["shell", "pm", "enable", "--user", uid, entry.package]
+    """Build the primary ADB restore command using explicit discriminated-union dispatch."""
+    match entry:
+        case DisableUserRollbackEntry():
+            uid = entry.profile.removeprefix("u")
+            return ["shell", "pm", "enable", "--user", uid, entry.package]
+        case UninstallUserRollbackEntry():
+            uid = entry.profile.removeprefix("u")
+            return ["shell", "pm", "install-existing", "--user", uid, entry.package]
+        case AppOpsRollbackEntry():
+            uid = entry.profile.removeprefix("u")
+            return [
+                "shell",
+                "cmd",
+                "appops",
+                "set",
+                "--user",
+                uid,
+                entry.package,
+                entry.op,
+                entry.previous_mode,
+            ]
+        case StandbyBucketRollbackEntry():
+            uid = entry.profile.removeprefix("u")
+            return [
+                "shell",
+                "am",
+                "set-standby-bucket",
+                "--user",
+                uid,
+                entry.package,
+                entry.previous_bucket,
+            ]
+        case SettingRollbackEntry():
+            if not entry.previous_present:
+                return ["shell", "settings", "delete", entry.namespace, entry.key]
+            assert entry.previous_value is not None
+            return ["shell", "settings", "put", entry.namespace, entry.key, entry.previous_value]
+        case _:
+            raise ValueError(f"Unsupported rollback entry: {entry!r}")
+
+
+def build_rollback_adb_commands(entry: RollbackEntry) -> list[list[str]]:
+    """Build full ordered restore command sequence for an entry."""
+    if isinstance(entry, UninstallUserRollbackEntry) and entry.previous_state == "disabled":
+        uid = entry.profile.removeprefix("u")
+        return [
+            ["shell", "pm", "install-existing", "--user", uid, entry.package],
+            ["shell", "pm", "disable-user", "--user", uid, entry.package],
+        ]
+    return [build_rollback_adb_args(entry)]
 
 
 def dump_android_state(adb: str, serial: str, out_dir: Path) -> Path:
     console.print(Panel.fit(t("step2.panel", out_dir=out_dir)))
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    users_raw = run_adb(adb, ["shell", "pm", "list", "users"], serial=serial)
+    users_raw = run_adb(
+        adb, ["shell", "pm", "list", "users"], serial=serial, timeout=ADB_TIMEOUT_PACKAGE
+    )
     user_ids = sorted(set(re.findall(r"UserInfo\{(\d+):", users_raw)), key=int) or ["0"]
     (out_dir / "users_ids.txt").write_text(" ".join(user_ids) + "\n", encoding="utf-8")
 
-    empty_profiles = [
-        f"u{uid}" for uid in user_ids if _dump_profile_packages(adb, serial, uid, out_dir) == 0
-    ]
+    empty_profiles: list[str] = []
+    fingerprints: dict[str, str] = {}
+    for uid in user_ids:
+        count, fp = _dump_profile_packages(adb, serial, uid, out_dir)
+        fingerprints[f"u{uid}"] = fp
+        if count == 0:
+            empty_profiles.append(f"u{uid}")
 
-    services_raw = run_adb(adb, ["shell", "dumpsys", "activity", "services"], serial=serial)
+    services_raw = run_adb(
+        adb, ["shell", "dumpsys", "activity", "services"], serial=serial, timeout=ADB_TIMEOUT_DUMP
+    )
     service_pattern = re.compile(r"ServiceRecord\{[^}]*\s(u\d+\s+[^}]+)\}")
     services = sorted({m.strip() for m in service_pattern.findall(services_raw.replace("\r", ""))})
     (out_dir / "running_services.txt").write_text(
@@ -305,6 +676,13 @@ def dump_android_state(adb: str, serial: str, out_dir: Path) -> Path:
     _dump_device_admins(adb, serial, out_dir)
     _dump_special_access(adb, serial, user_ids, out_dir)
     _dump_privacy_settings(adb, serial, out_dir)
+
+    meta = DumpMetadata(
+        device_serial=serial,
+        created_at=datetime.now(UTC).isoformat(),
+        package_fingerprints=fingerprints,
+    )
+    (out_dir / "dump_meta.json").write_text(meta.model_dump_json(indent=2), encoding="utf-8")
 
     if empty_profiles:
         console.print(t("step2.empty_profiles_warning", profiles=", ".join(empty_profiles)))

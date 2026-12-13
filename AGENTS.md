@@ -4,20 +4,29 @@ Guidance for AI coding agents working in this repository.
 
 ## Project Overview
 
-Interactive Android ADB privacy/bloatware audit and debloat wizard built as a PEP 723 standalone Python 3.12+ script ([wizard.py](wizard.py)) managed with `uv`.
+Interactive Android ADB privacy/bloatware audit and debloat wizard packaged under `src/adb_debloat_wizard/` with a PEP 723 standalone launcher ([wizard.py](wizard.py)) managed with `uv`.
 
-### Key Files
-- `wizard.py` — Main 6-step CLI (`audit` and `rollback` subcommands), Pydantic v2 models, ADB helpers, agent runner, retry loop, and i18n loader.
-- `config.yml` — Default `language`, `active_agent`, and CLI agent definitions (`claude`, `codex`, `agy`, `opencode`, `custom_local`).
-- `prompt.md` — Base audit instructions combined at runtime with inline `<file>` dumps, JSON Schema, and output-language constraint.
-- `locales/*.yml` — Translation catalogs (`en.yml`, `pl.yml`, `de.yml`, `fr.yml`, `it.yml`). `en.yml` is the canonical fallback.
-- `pyproject.toml` / `README.md` — Project metadata and user documentation.
+### Key Modules & Files
+- `wizard.py` — Thin PEP 723 launcher adding `src/` to `sys.path` and delegating to `adb_debloat_wizard.cli:main`.
+- `src/adb_debloat_wizard/cli.py` — Interactive CLI (`audit`, `harden`, `rollback`), Rich/Markdown rendering, and prompt orchestration.
+- `src/adb_debloat_wizard/adb.py` — Bounded-timeout ADB runner, strict target-device checks, tri-state setting/AppOps/standby/package readers, read-only state dump, `dump_meta.json` fingerprinting, and explicit rollback command dispatch.
+- `src/adb_debloat_wizard/planner.py` — Deterministic eligibility checks, per-profile package state preservation, conflict detection, and imported-dump freshness/target write guards.
+- `src/adb_debloat_wizard/recovery.py` — Atomic exclusive transaction creation (`audits/recovery/`), pre-write journaling, live-state reconciliation, strict v2 validation, and validated legacy v1 migration.
+- `src/adb_debloat_wizard/agent.py` — Filtered CLI subprocess environment, provider/bundle preview, redaction across retries, and Pydantic validation retry loop.
+- `src/adb_debloat_wizard/llm_api.py` — Direct HTTP LLM API clients (`openai_compat`, `anthropic`, `gemini`).
+- `src/adb_debloat_wizard/models.py` — Pydantic v2 models, discriminated-union rollback schemas, and anti-hallucination dump verification.
+- `src/adb_debloat_wizard/i18n.py` — `importlib.resources`-backed YAML locale loader and `--lang` detection.
+- `src/adb_debloat_wizard/prompt.md` — Bundled default audit instructions.
+- `src/adb_debloat_wizard/locales/*.yml` — Packaged translation catalogs (`en.yml`, `pl.yml`, `de.yml`, `fr.yml`, `it.yml`). `en.yml` is the canonical fallback.
+- `config.yml` — Default `language`, `active_agent`, and CLI/API agent definitions (`pass_env` allowlists for CLI agents).
+- `scripts/quality_gate.py` — Strict local/CI gate (Ruff format/lint/C90, Pyright, Radon A/B, Unref, locale parity, repo hygiene, Pytest with branch coverage).
 
 ## Running & Verifying Changes
 
-Dependencies are declared inline in `wizard.py` (PEP 723), so always run via `uv run`:
-
 ```bash
+# Full quality gate (must pass before finishing any change)
+uv run python scripts/quality_gate.py
+
 # CLI help (English / localized)
 uv run wizard.py --help
 uv run wizard.py --lang pl --help
@@ -27,25 +36,37 @@ uv run wizard.py audit --skip-dump ./android_audit --dry-run
 
 # Rollback preview
 uv run wizard.py rollback --dry-run
+
+# Clean-wheel smoke test outside the repo checkout
+uv build --wheel --out-dir dist
+uv venv /tmp/wheel-smoke
+uv pip install --python /tmp/wheel-smoke dist/*.whl
 ```
 
-When modifying `locales/*.yml` or `wizard.py`, verify 100% key parity across all locale files and ensure every `t("...")` key in `wizard.py` exists in `locales/en.yml`.
+When modifying `src/adb_debloat_wizard/locales/*.yml` or `src/`, run `uv run python scripts/quality_gate.py` to verify 100% key parity across all locale files and ensure every `t("...")` key exists in `en.yml`.
 
 ## Architecture & Invariants
 
-1. **Anti-hallucination validation**: `AuditReport.verify_against_dump()` validates every `(profile, package)` pair against `packages_<profile>_*.txt` and `running_services.txt` (including `c:<client_pkg>`). Do not weaken this check.
+1. **Anti-hallucination & conflict validation**: `AuditReport.verify_against_dump()` validates every `(profile, package)` pair against `packages_<profile>_*.txt` and `running_services.txt` (including `c:<client_pkg>`), and `check_no_duplicates_or_conflicts()` rejects duplicate or contradictory classifications. Do not weaken these checks.
 2. **Strict `safe_to_disable` schema**: `SafePackageFinding` pins `risk: Literal["low"]` so the generated JSON Schema enforces low-risk-only entries on the first attempt.
-3. **Agent isolation & Windows compatibility**:
-   - `run_agent_once()` executes agents inside an isolated `TemporaryDirectory` (`cwd=tmp_path`).
-   - Prefer `input_mode: stdin` or `input_mode: file` (not `arg` with `{prompt}`) so full ADB dumps do not hit Windows' ~32 KB command-line limit.
-   - CLI agents that refuse to run outside a Git repo (e.g., `codex exec`) must pass `--skip-git-repo-check`.
-   - CLI agents that wrap stdout in a JSON envelope (e.g., `claude`, `agy`) must configure `stdout_envelope_key`.
-   - Always write UTF-8 files without BOM (`encoding="utf-8"`).
-4. **ADB safety**:
-   - Dumping (`dump_android_state`) must remain strictly read-only.
-   - Never run `adb shell pm disable-user`, `pm enable`, or `adb reboot` during automated testing.
-   - `find_adb()` must stay deferred so `--skip-dump --dry-run` works offline without `adb` installed.
-5. **Localization (i18n)**:
-   - Never hardcode user-facing strings in `wizard.py`; add keys to `locales/en.yml` and all sibling `locales/*.yml` files, and reference them via `t("key", ...)`.
-6. **Privacy**:
-   - Never commit `android_audit/`, `audits/`, `audit_result.*`, or `rollback_*.json` (they contain personal app lists and device serial numbers and are excluded in `.gitignore`).
+3. **Recovery guarantees**:
+   - All writes and rollbacks bind strictly to the recorded `device_serial` via `require_adb_device()`. Never silently target a different connected device.
+   - `RollbackEntry` is a strict discriminated union (`extra="forbid"`). Missing action-specific fields or unknown actions must reject the whole file with zero writes. Legacy v1 files migrate only through `migrate_legacy_rollback_dict()`.
+   - State readers (`read_setting_state`, `read_appop_mode`, `read_standby_bucket`, `read_package_state`) return tri-state `ReadState` (`value`, `absent`, `unknown`). Never invent defaults on failed/empty/unfamiliar output; skip writes when prior state is `unknown`.
+   - `RecoveryJournal` persists each entry atomically (`pending` -> write -> live verify -> `completed`/`failed`/`uncertain`) before executing the ADB write. Interruption or timeout reconciles against live state before retrying or rolling back.
+   - Automatic rollback discovery scans only `audits/recovery/rollback_*.json` (non-recursive).
+4. **Explicit & deterministic changes**:
+   - Interactive package and confirmation prompts default to unchecked / `False`.
+   - `planner.build_action_plan()` preserves per-profile package state (`enabled` vs `disabled` vs `all_uninstalled`) and excludes critical, disabled, or absent packages independently of the AI.
+   - `--skip-dump` defaults to read-only unless `--allow-writes` is passed AND `dump_meta.json` matches the live device serial, age window, and package fingerprints.
+5. **Agent isolation, privacy & Windows compatibility**:
+   - `_run_cli_agent_once()` runs in an isolated `TemporaryDirectory` (`cwd=tmp_path`) with `build_agent_env()` passing only OS essentials + `pass_env` + `env`.
+   - Always preview provider destination and bundle categories/bytes before sending, and preserve `--exclude-category` / `--redact` across retries.
+   - Prefer `input_mode: stdin` or `file` (not `arg` with `{prompt}`) to avoid Windows' ~32 KB command-line limit, and always write UTF-8 without BOM (`encoding="utf-8"`).
+6. **ADB safety & bounded timeouts**:
+   - `dump_android_state()` remains strictly read-only. Never run `pm disable-user`, `pm enable`, or `adb reboot` during automated tests.
+   - `find_adb()` must stay deferred so offline `--skip-dump` dry-runs work without `adb` installed.
+   - Every `run_adb` / `run_adb_result` call uses an operation-specific timeout (`ADB_TIMEOUT_QUICK`, `ADB_TIMEOUT_PACKAGE`, `ADB_TIMEOUT_DUMP`).
+7. **Localization & privacy**:
+   - Never hardcode user-facing strings in `src/`; add keys to all five `src/adb_debloat_wizard/locales/*.yml` files and reference them via `t("key", ...)`.
+   - Never commit `android_audit/`, `audits/`, `audit_result.*`, `rollback_*.json`, or `dist/`.

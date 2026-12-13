@@ -7,9 +7,10 @@ Interactive Android ADB privacy/bloatware audit and debloat wizard powered by pl
 - **Read-only ADB state dump**: Collects installed, enabled, disabled, third-party, and uninstalled packages per Android user profile (`u0`, `u10`, etc.) along with active background services (`running_services.txt`).
 - **Pluggable AI backends (CLI + Direct LLM APIs)**: Works with CLI agents (`codex`, `claude`, `agy`, `opencode`, `custom_local`) or direct HTTP APIs (`openai_compat` for OpenAI/OpenRouter/Ollama/vLLM, `anthropic`, and `gemini`) configured in `config.yml`.
 - **Anti-hallucination validation**: Every `(profile, package)` returned by the AI is verified against the actual dump files (`packages_*.txt` and `running_services.txt`). `safe_to_disable` entries are schema-locked to `risk: "low"`, and validation errors trigger automatic retries with error feedback.
-- **Safety-first interactive selection**: Displays categorized findings (`safe_to_disable`, `move_to_shelter`, `manual_review`) in terminal tables. Only `safe_to_disable` packages are offered for disabling, and packages matching critical tokens (e.g., `systemui`, `webview`, `launcher`, `telephony`, `permissioncontroller`, `keychain`, `biometrics`, `com.google.android.gms`, `com.google.android.gsf`, `com.android.settings`) are unchecked by default with an explicit warning.
-- **Automatic rollback snapshots**: Every disable run saves a timestamped `rollback_<YYYYMMDD_HHMMSS>.json` file so you can re-enable packages in one command.
-- **Localized UI & reports**: Built-in translations for English (`en`), Polish (`pl`), German (`de`), French (`fr`), and Italian (`it`).
+- **Safety-first interactive selection**: Displays categorized findings (`safe_to_disable`, `move_to_shelter`, `manual_review`) in terminal tables. All checkboxes and write confirmations start unchecked/`False` by default, deterministic eligibility checks exclude already-disabled, absent, or potentially critical packages independently of the AI, and conflicting recommendations are blocked for review.
+- **Durable recovery & device binding**: Every change is persisted atomically (`pending` → live verification → `completed`/`failed`/`uncertain`) with a unique transaction ID under `audits/recovery/rollback_<YYYYMMDD_HHMMSS>_<tx_id>.json` before the ADB command runs, bound strictly to the recorded `device_serial`.
+- **Provider & bundle transparency**: Previews the target AI provider/endpoint, categories, and byte size before transmitting, supports `--exclude-category` and `--redact` (enforced across retries), and filters CLI subprocess environments to OS essentials plus `pass_env`.
+- **Localized UI & reports**: Packaged translations in `src/adb_debloat_wizard/locales/` for English (`en`), Polish (`pl`), German (`de`), French (`fr`), and Italian (`it`), loaded via `importlib.resources` so installed wheels work from any directory.
 
 ---
 
@@ -95,9 +96,12 @@ uv run wizard.py audit [OPTIONS]
 | `--prompt PATH` | Bundled `prompt.md` (or `./prompt.md` if present) | Path to base audit instructions file. |
 | `--agent NAME` | `active_agent` in `config.yml` | Override which configured agent to run. |
 | `--model NAME` | From agent config | Override the model for direct LLM API agents (e.g., `gpt-4.1`, `claude-sonnet-4-5`). |
-| `--skip-dump DIR` | `None` | Skip ADB dump and read existing dump files from `DIR`. |
+| `--skip-dump DIR` | `None` | Skip ADB dump and read existing dump files from `DIR` (defaults to read-only dry-run). |
+| `--allow-writes` | `False` | Allow device writes with `--skip-dump` after verifying `dump_meta.json` serial, age, and live package fingerprints. |
+| `--exclude-category CAT` | `None` | Exclude an audit category (`users`, `packages`, `services`, `device_admins`, `special_access`, `privacy_settings`) before sending to AI (repeatable). |
+| `--redact FIELD` | `None` | Redact a setting or special-access field before sending to AI and across retry prompts (repeatable). |
 | `--retries N` | `1` | Number of retry attempts if Pydantic/dump validation fails. |
-| `--dry-run` | `False` | Print `adb shell pm disable-user` commands instead of executing them. |
+| `--dry-run` | `False` | Skip device modifications (still sends the previewed audit bundle to the selected AI agent unless cancelled). |
 
 ### `harden` Subcommand
 
@@ -118,7 +122,7 @@ uv run wizard.py rollback [OPTIONS] [FILE]
 
 | Argument / Option | Default | Description |
 | :--- | :--- | :--- |
-| `FILE` | Latest `rollback_*.json` | Optional path to a specific rollback JSON file. |
+| `FILE` | Latest file in `audits/recovery/` | Optional path to a specific rollback JSON file. |
 | `--lang LANG` | From `config.yml` (`en`) | Override UI language. |
 | `--dry-run` | `False` | Print `adb shell pm enable` commands without executing them. |
 
@@ -135,10 +139,16 @@ uv run wizard.py rollback [OPTIONS] [FILE]
    - `special_access.txt` (Accessibility services, Notification Listeners, and `SYSTEM_ALERT_WINDOW` / `GET_USAGE_STATS` / `REQUEST_INSTALL_PACKAGES` grants per profile)
    - `privacy_settings.txt` (Private DNS, background Wi-Fi/BLE scanning, lockscreen notifications, and crash reporting posture)
    Once this step finishes, you can safely disconnect your phone during AI analysis.
-3. **Step 3 — AI Analysis**: Combines `prompt.md`, all dump files (wrapped in `<file name="...">` tags), the `AuditReport` JSON Schema, and the output-language instruction. Runs the selected agent inside an isolated temporary directory.
-4. **Step 4 — Pydantic Validation & Artifacts**: Parses the JSON output (unwrapping `stdout_envelope_key` if configured) and validates every `(profile, package)` against the dump. Saves `audit_result.json` and `audit_result.md` inside the audit directory.
-5. **Step 5 — Interactive Review**: Displays three tables (`safe_to_disable`, `move_to_shelter`, `manual_review`) and opens a checkbox selector for `safe_to_disable`. Potentially critical package names are automatically unchecked and marked with a warning.
-6. **Step 6 — Disable, Soft Restrictions & Rollback Snapshot**: Asks for final confirmation, runs `adb shell pm disable-user --user <uid> <package>` for each selected `safe_to_disable` item (offering reversible `pm uninstall -k --user` fallback for stubs that refuse `disable-user`), writes `rollback_<YYYYMMDD_HHMMSS>.json`, and optionally offers to reboot the device. If `move_to_shelter` items are present, you can also optionally apply **soft restrictions** (`RUN_IN_BACKGROUND ignore`, `RUN_ANY_IN_BACKGROUND ignore`, `READ_CLIPBOARD ignore`, and `am set-standby-bucket ... restricted`) while snapshotting prior values into a typed rollback file so `rollback` restores every action (`pm enable`, `pm install-existing`, `cmd appops set`, `am set-standby-bucket`, `settings put`/`delete`).
+3. **Step 3 — AI Analysis**: Previews the target provider, categories, file count, and byte size and requires explicit confirmation before sending. Combines `prompt.md`, allowed dump files (with any `--redact` fields replaced by `[REDACTED]`), the `AuditReport` JSON Schema, and the output-language instruction. Runs CLI agents inside an isolated temporary directory with a filtered environment (`BASE_SAFE_ENV_VARS` + `pass_env`). Note: `--dry-run` skips device writes but still sends the confirmed audit bundle to the selected AI provider.
+4. **Step 4 — Pydantic Validation & Artifacts**: Parses the JSON output (unwrapping `stdout_envelope_key` if configured), rejects duplicate/conflicting `(profile, package)` entries, and validates every `(profile, package)` against the dump. Saves `audit_result.json` and `audit_result.md` inside the audit directory.
+5. **Step 5 — Interactive Review**: Displays three tables (`safe_to_disable`, `move_to_shelter`, `manual_review`), flags packages excluded by deterministic eligibility checks, and opens an all-unchecked selector for eligible `safe_to_disable` items.
+6. **Step 6 — Durable Execution, Soft Restrictions & Recovery**: Binds strictly to the verified `device_serial`, requires explicit confirmation (`default=False`), checks live per-profile state right before each write, and atomically records each operation (`pending` -> verify -> `completed`/`failed`/`uncertain`) to `audits/recovery/rollback_<timestamp>_<tx_id>.json` before running `pm disable-user`, reversible system-package `pm uninstall -k --user`, `appops set`, or `am set-standby-bucket`.
+
+### Unsupported or Non-Automatic Recovery Cases
+
+- **Unreadable prior state**: If an AppOp mode, standby bucket, setting, or package state returns an ADB error, timeout, or unrecognized output (`unknown`), the wizard skips modifying that target rather than guessing a fallback value.
+- **Non-system package uninstall fallback**: `pm uninstall -k --user` fallback is skipped for non-system packages because `pm install-existing` cannot restore user-installed APKs without their APK source.
+- **Uncertain entries after interruption/timeout**: If a write times out or is interrupted and live reconciliation cannot confirm either the previous or intended state, rollback marks/leaves the entry as `uncertain` for manual inspection instead of blindly overwriting the device.
 
 ---
 
@@ -169,6 +179,7 @@ agents:
 | `stdout_envelope_key` | `str \| null` (default: `null`) | JSON key to unwrap when an agent wraps its output in a JSON envelope (e.g., `result` for `claude`, `response` for `agy`). |
 | `timeout_seconds` | `10`–`3600` (default: `300`) | Subprocess timeout in seconds. |
 | `env` | `dict[str, str]` (default: `{}`) | Extra environment variables passed to the agent process (e.g., `NO_COLOR: "1"`). |
+| `pass_env` | `list[str]` (default: `[]`) | Explicit allowlist of parent environment variable names (e.g., `OPENAI_API_KEY`) forwarded to the CLI subprocess; unrelated parent secrets are stripped. |
 
 ### Direct LLM API Fields (`kind: openai_compat | anthropic | gemini`)
 
@@ -204,9 +215,9 @@ Preconfigured entries in `config.yml` include CLI agents (`claude`, `codex`, `ag
 
 ---
 
-## Localization (`locales/`)
+## Localization (`src/adb_debloat_wizard/locales/`)
 
-Catalogs are stored in `locales/*.yml`:
+Catalogs are packaged inside `src/adb_debloat_wizard/locales/*.yml`:
 
 - `en.yml` (English — canonical fallback)
 - `pl.yml` (Polish)
@@ -215,7 +226,7 @@ Catalogs are stored in `locales/*.yml`:
 - `it.yml` (Italian)
 
 To add a new language:
-1. Copy `locales/en.yml` to `locales/<code>.yml` and translate the values (preserving `{placeholder}` tokens).
+1. Copy `src/adb_debloat_wizard/locales/en.yml` to `src/adb_debloat_wizard/locales/<code>.yml` and translate the values (preserving `{placeholder}` tokens).
 2. Run with `--lang <code>` or set `language: <code>` in `config.yml`. Any missing keys automatically fall back to `en.yml`.
 
 ---
@@ -240,13 +251,16 @@ The default audit instructions are bundled inside the package at `src/adb_debloa
 ```text
 src/adb_debloat_wizard/
 ├── __init__.py   # Package metadata
-├── adb.py        # ADB device discovery & read-only state dump
-├── agent.py      # AI CLI runner, prompt assembly & retry loop
+├── adb.py        # Bounded-timeout ADB runner, strict state readers & read-only dump
+├── agent.py      # Filtered CLI runner, provider preview, redaction & retry loop
 ├── cli.py        # 6-step CLI, Markdown/Rich tables, disable & rollback
-├── i18n.py       # YAML locale loader & --lang detection
+├── i18n.py       # importlib.resources YAML locale loader & --lang detection
 ├── llm_api.py    # Direct HTTP LLM API clients (OpenAI-compat, Anthropic, Gemini)
-├── models.py     # Pydantic v2 models & anti-hallucination verification
-└── prompt.md     # Bundled default audit prompt
+├── locales/      # Packaged translation catalogs (en, pl, de, fr, it)
+├── models.py     # Pydantic v2 models, discriminated-union rollback & dump verification
+├── planner.py    # Deterministic eligibility checks, conflicts & imported dump guards
+├── prompt.md     # Bundled default audit prompt
+└── recovery.py   # Atomic pre-write recovery journal, migration & reconciliation
 wizard.py         # Standalone PEP 723 launcher (delegates to adb_debloat_wizard.cli)
 ```
 

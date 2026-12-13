@@ -1,13 +1,32 @@
-"""Pydantic v2 models and anti-hallucination dump verification."""
+"""Pydantic v2 models, anti-hallucination verification, and strict rollback schemas."""
 
 from __future__ import annotations
 
 import re
 from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from typing import Annotated, Literal
+from uuid import uuid4
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator, model_validator
+
+PACKAGE_PATTERN = r"^[a-zA-Z0-9_]+(\.[a-zA-Z0-9_]+)+$"
+PROFILE_PATTERN = r"^u\d+$"
+APPOP_NAME_PATTERN = r"^[A-Z0-9_:]+$"
+SETTING_KEY_PATTERN = r"^[a-zA-Z0-9_.-]+$"
+
+type AppOpMode = Literal["allow", "ignore", "deny", "default", "foreground"]
+type StandbyBucket = Literal[
+    "exempted",
+    "active",
+    "working_set",
+    "frequent",
+    "rare",
+    "restricted",
+]
+type SettingNamespace = Literal["global", "secure", "system"]
+type EntryStatus = Literal["pending", "completed", "failed", "uncertain", "rolled_back"]
 
 
 class CliAgentConfig(BaseModel):
@@ -20,6 +39,7 @@ class CliAgentConfig(BaseModel):
     stdout_envelope_key: str | None = None
     timeout_seconds: int = Field(default=300, ge=10, le=3600)
     env: dict[str, str] = Field(default_factory=dict)
+    pass_env: list[str] = Field(default_factory=list)
 
 
 class ApiAgentConfig(BaseModel):
@@ -55,8 +75,8 @@ class WrapperConfig(BaseModel):
 
 
 class PackageFindingBase(BaseModel):
-    package: str = Field(..., pattern=r"^[a-zA-Z0-9_]+(\.[a-zA-Z0-9_]+)+$")
-    profile: str = Field(..., pattern=r"^u\d+$")
+    package: str = Field(..., pattern=PACKAGE_PATTERN)
+    profile: str = Field(..., pattern=PROFILE_PATTERN)
     reason: str = Field(..., min_length=5)
 
 
@@ -68,29 +88,103 @@ class SafePackageFinding(PackageFindingBase):
     risk: Literal["low"] = "low"
 
 
-def _collect_packages_by_profile(audit_dir: Path) -> dict[str, set[str]]:
-    packages_by_profile: dict[str, set[str]] = {}
-    for path in audit_dir.glob("packages_*.txt"):
-        match = re.match(r"^packages_(u\d+)_", path.name)
+@dataclass(frozen=True, slots=True)
+class ProfilePackageInventory:
+    """Per-profile package sets kept separate so disabled/uninstalled apps are not merged."""
+
+    enabled: frozenset[str]
+    disabled: frozenset[str]
+    third_party: frozenset[str]
+    all_uninstalled: frozenset[str]
+    running_services: frozenset[str]
+    has_enabled_file: bool
+
+    def all_known_packages(self) -> set[str]:
+        return set(
+            self.enabled
+            | self.disabled
+            | self.third_party
+            | self.all_uninstalled
+            | self.running_services
+        )
+
+
+def _read_package_list_file(path: Path) -> set[str]:
+    pkgs: set[str] = set()
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if line.startswith("package:"):
+            pkg = line.removeprefix("package:").strip()
+            if pkg:
+                pkgs.add(pkg)
+    return pkgs
+
+
+def _read_services_by_profile(audit_dir: Path) -> dict[str, set[str]]:
+    by_profile: dict[str, set[str]] = {}
+    services_file = audit_dir / "running_services.txt"
+    if not services_file.exists():
+        return by_profile
+
+    svc_re = re.compile(r"^(u\d+)\s+([a-zA-Z0-9_]+(?:\.[a-zA-Z0-9_]+)+)/")
+    client_re = re.compile(r"\bc:([a-zA-Z0-9_]+(?:\.[a-zA-Z0-9_]+)+)\b")
+    for line in services_file.read_text(encoding="utf-8").splitlines():
+        m = svc_re.match(line.strip())
+        if not m:
+            continue
+        pkgs = by_profile.setdefault(m.group(1), set())
+        pkgs.add(m.group(2))
+        pkgs.update(client_re.findall(line))
+    return by_profile
+
+
+def load_profile_inventories(audit_dir: Path) -> dict[str, ProfilePackageInventory]:
+    """Load per-profile dump files into separate state sets without merging them."""
+    raw_sets: dict[str, dict[str, set[str]]] = {}
+    has_enabled: set[str] = set()
+
+    for path in sorted(audit_dir.glob("packages_*.txt")):
+        match = re.match(
+            r"^packages_(u\d+)_(enabled|disabled|3rdparty|all_uninstalled)\.txt$", path.name
+        )
         if not match:
             continue
-        pkgs = packages_by_profile.setdefault(match.group(1), set())
-        for line in path.read_text(encoding="utf-8").splitlines():
-            if line.startswith("package:"):
-                pkgs.add(line.removeprefix("package:").strip())
+        profile, kind = match.group(1), match.group(2)
+        profile_map = raw_sets.setdefault(
+            profile,
+            {"enabled": set(), "disabled": set(), "3rdparty": set(), "all_uninstalled": set()},
+        )
+        profile_map[kind].update(_read_package_list_file(path))
+        if kind == "enabled":
+            has_enabled.add(profile)
 
-    services_file = audit_dir / "running_services.txt"
-    if services_file.exists():
-        svc_re = re.compile(r"^(u\d+)\s+([a-zA-Z0-9_]+(?:\.[a-zA-Z0-9_]+)+)/")
-        client_re = re.compile(r"\bc:([a-zA-Z0-9_]+(?:\.[a-zA-Z0-9_]+)+)\b")
-        for line in services_file.read_text(encoding="utf-8").splitlines():
-            m = svc_re.match(line.strip())
-            if not m:
-                continue
-            pkgs = packages_by_profile.setdefault(m.group(1), set())
-            pkgs.add(m.group(2))
-            pkgs.update(client_re.findall(line))
+    services = _read_services_by_profile(audit_dir)
+    all_profiles = set(raw_sets) | set(services)
+    inventories: dict[str, ProfilePackageInventory] = {}
+    for profile in sorted(all_profiles):
+        entry = raw_sets.get(profile, {})
+        inventories[profile] = ProfilePackageInventory(
+            enabled=frozenset(entry.get("enabled", set())),
+            disabled=frozenset(entry.get("disabled", set())),
+            third_party=frozenset(entry.get("3rdparty", set())),
+            all_uninstalled=frozenset(entry.get("all_uninstalled", set())),
+            running_services=frozenset(services.get(profile, set())),
+            has_enabled_file=profile in has_enabled,
+        )
+    return inventories
 
+
+def _collect_packages_by_profile(audit_dir: Path) -> dict[str, set[str]]:
+    inventories = load_profile_inventories(audit_dir)
+    packages_by_profile: dict[str, set[str]] = {
+        profile: inv.all_known_packages() for profile, inv in inventories.items()
+    }
+    # Preserve fallback for any custom packages_u<id>_*.txt suffix outside standard 4.
+    for path in audit_dir.glob("packages_*.txt"):
+        match = re.match(r"^packages_(u\d+)_", path.name)
+        if match:
+            packages_by_profile.setdefault(match.group(1), set()).update(
+                _read_package_list_file(path)
+            )
     return packages_by_profile
 
 
@@ -136,10 +230,38 @@ def _validate_findings_against_dump(
         raise ValueError(f"safe_to_disable must only contain risk='low': {bad_risk}")
 
 
+def find_duplicate_or_conflicting_findings(report: AuditReport) -> list[str]:
+    """Return sorted 'profile:package' keys that appear more than once across/within sections."""
+    seen: dict[tuple[str, str], list[str]] = {}
+    sections: tuple[tuple[str, Sequence[PackageFindingBase]], ...] = (
+        ("safe_to_disable", report.safe_to_disable),
+        ("move_to_shelter", report.move_to_shelter),
+        ("manual_review", report.manual_review),
+    )
+    for section_name, items in sections:
+        for item in items:
+            seen.setdefault((item.profile, item.package), []).append(section_name)
+
+    return sorted(
+        f"{profile}:{package} ({', '.join(locs)})"
+        for (profile, package), locs in seen.items()
+        if len(locs) > 1
+    )
+
+
 class AuditReport(BaseModel):
     safe_to_disable: list[SafePackageFinding]
     move_to_shelter: list[PackageFinding]
     manual_review: list[PackageFinding]
+
+    @model_validator(mode="after")
+    def check_no_duplicates_or_conflicts(self) -> AuditReport:
+        conflicts = find_duplicate_or_conflicting_findings(self)
+        if conflicts:
+            raise ValueError(
+                f"Duplicate or conflicting classifications for (profile, package): {conflicts}"
+            )
+        return self
 
     @model_validator(mode="after")
     def verify_against_dump(self, info: ValidationInfo) -> AuditReport:
@@ -156,23 +278,104 @@ class AuditReport(BaseModel):
         return self
 
 
-class RollbackEntry(BaseModel):
-    action: Literal[
-        "disable_user",
-        "uninstall_user",
-        "appops_set",
-        "standby_bucket",
-        "setting_put",
-    ] = "disable_user"
-    package: str = ""
-    profile: str = "u0"
-    op: str | None = None
-    namespace: Literal["global", "secure", "system"] | None = None
-    key: str | None = None
+class DumpMetadata(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    schema_version: Literal[1] = 1
+    device_serial: str = Field(..., min_length=1)
+    created_at: str = Field(..., min_length=1)
+    package_fingerprints: dict[str, str] = Field(default_factory=dict)
+
+    @field_validator("device_serial")
+    @classmethod
+    def check_serial_non_blank(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("device_serial must not be blank")
+        return value
+
+
+class _RollbackEntryBase(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    entry_id: str = Field(default_factory=lambda: uuid4().hex[:12], min_length=1)
+    status: EntryStatus = "completed"
+    error: str | None = None
+
+
+class DisableUserRollbackEntry(_RollbackEntryBase):
+    action: Literal["disable_user"] = "disable_user"
+    package: str = Field(..., pattern=PACKAGE_PATTERN)
+    profile: str = Field(..., pattern=PROFILE_PATTERN)
+    previous_state: Literal["enabled"] = "enabled"
+    intended_state: Literal["disabled"] = "disabled"
+
+
+class UninstallUserRollbackEntry(_RollbackEntryBase):
+    action: Literal["uninstall_user"] = "uninstall_user"
+    package: str = Field(..., pattern=PACKAGE_PATTERN)
+    profile: str = Field(..., pattern=PROFILE_PATTERN)
+    previous_state: Literal["enabled", "disabled"] = "enabled"
+    intended_state: Literal["uninstalled"] = "uninstalled"
+
+
+class AppOpsRollbackEntry(_RollbackEntryBase):
+    action: Literal["appops_set"] = "appops_set"
+    package: str = Field(..., pattern=PACKAGE_PATTERN)
+    profile: str = Field(..., pattern=PROFILE_PATTERN)
+    op: str = Field(..., pattern=APPOP_NAME_PATTERN)
+    previous_mode: AppOpMode
+    intended_mode: AppOpMode = "ignore"
+
+
+class StandbyBucketRollbackEntry(_RollbackEntryBase):
+    action: Literal["standby_bucket"] = "standby_bucket"
+    package: str = Field(..., pattern=PACKAGE_PATTERN)
+    profile: str = Field(..., pattern=PROFILE_PATTERN)
+    previous_bucket: StandbyBucket
+    intended_bucket: StandbyBucket = "restricted"
+
+
+class SettingRollbackEntry(_RollbackEntryBase):
+    action: Literal["setting_put"] = "setting_put"
+    namespace: SettingNamespace
+    key: str = Field(..., pattern=SETTING_KEY_PATTERN)
+    previous_present: bool
     previous_value: str | None = None
+    intended_value: str | None = None
+
+    @model_validator(mode="after")
+    def validate_setting_state(self) -> SettingRollbackEntry:
+        if self.previous_present and self.previous_value is None:
+            raise ValueError("previous_value must be provided when previous_present is True")
+        if not self.previous_present and self.previous_value is not None:
+            raise ValueError("previous_value must be None when previous_present is False")
+        if self.status in ("pending", "uncertain") and self.intended_value is None:
+            raise ValueError("intended_value is required for pending or uncertain setting entries")
+        return self
+
+
+type RollbackEntry = Annotated[
+    DisableUserRollbackEntry
+    | UninstallUserRollbackEntry
+    | AppOpsRollbackEntry
+    | StandbyBucketRollbackEntry
+    | SettingRollbackEntry,
+    Field(discriminator="action"),
+]
 
 
 class RollbackRecord(BaseModel):
-    created_at: str
-    device_serial: str
+    model_config = ConfigDict(extra="forbid")
+
+    schema_version: Literal[2] = 2
+    transaction_id: str = Field(default_factory=lambda: uuid4().hex[:12], min_length=1)
+    created_at: str = Field(..., min_length=1)
+    device_serial: str = Field(..., min_length=1)
     entries: list[RollbackEntry]
+
+    @field_validator("device_serial")
+    @classmethod
+    def check_device_serial_non_blank(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("device_serial must not be blank")
+        return value

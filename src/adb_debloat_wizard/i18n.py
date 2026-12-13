@@ -2,32 +2,46 @@
 
 from __future__ import annotations
 
+from importlib.resources import files
+from importlib.resources.abc import Traversable
 from pathlib import Path
 
 import yaml
 from rich.console import Console
 
 console = Console()
-LOCALES_DIR = Path(__file__).resolve().parents[2] / "locales"
+
+
+def default_locales_dir() -> Traversable:
+    return files("adb_debloat_wizard").joinpath("locales")
+
+
+def _read_locale_catalog(base_dir: Path | Traversable, filename: str) -> dict[str, str] | None:
+    target = (
+        base_dir.joinpath(filename) if isinstance(base_dir, Traversable) else base_dir / filename
+    )
+    if not target.is_file():
+        return None
+    data = yaml.safe_load(target.read_text(encoding="utf-8")) or {}
+    return {str(k): str(v) for k, v in data.items()}
 
 
 class Translator:
-    def __init__(self, lang: str = "en", locales_dir: Path = LOCALES_DIR) -> None:
+    def __init__(self, lang: str = "en", locales_dir: Path | Traversable | None = None) -> None:
         self.lang = lang.lower().strip() or "en"
-        self.locales_dir = locales_dir
+        base_dir = locales_dir if locales_dir is not None else default_locales_dir()
+        self.locales_dir = base_dir
         self._strings: dict[str, str] = {}
         self.missing_locale = False
 
-        base_file = locales_dir / "en.yml"
-        if base_file.exists():
-            data = yaml.safe_load(base_file.read_text(encoding="utf-8")) or {}
-            self._strings.update({str(k): str(v) for k, v in data.items()})
+        base_catalog = _read_locale_catalog(base_dir, "en.yml")
+        if base_catalog is not None:
+            self._strings.update(base_catalog)
 
         if self.lang != "en":
-            target_file = locales_dir / f"{self.lang}.yml"
-            if target_file.exists():
-                data = yaml.safe_load(target_file.read_text(encoding="utf-8")) or {}
-                self._strings.update({str(k): str(v) for k, v in data.items()})
+            target_catalog = _read_locale_catalog(base_dir, f"{self.lang}.yml")
+            if target_catalog is not None:
+                self._strings.update(target_catalog)
             else:
                 self.missing_locale = True
 

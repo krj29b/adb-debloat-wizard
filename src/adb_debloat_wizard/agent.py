@@ -1,4 +1,4 @@
-"""AI CLI agent runner, prompt assembly, and Pydantic retry loop."""
+"""AI CLI agent runner, prompt assembly, bundle preview/redaction, and retry loop."""
 
 from __future__ import annotations
 
@@ -9,6 +9,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from collections.abc import Collection, Mapping
+from dataclasses import dataclass
 from importlib.resources import files
 from pathlib import Path
 
@@ -16,32 +18,186 @@ from pydantic import ValidationError
 from rich.panel import Panel
 
 from adb_debloat_wizard.i18n import console, get_translator, t
-from adb_debloat_wizard.llm_api import call_llm_api
+from adb_debloat_wizard.llm_api import DEFAULT_BASE_URLS, call_llm_api
 from adb_debloat_wizard.models import AgentConfig, ApiAgentConfig, AuditReport, CliAgentConfig
 
-AUDIT_FILE_PATTERNS = (
-    "users_ids.txt",
-    "packages_*.txt",
-    "running_services.txt",
-    "device_admins.txt",
-    "special_access.txt",
-    "privacy_settings.txt",
+AUDIT_CATEGORIES: tuple[tuple[str, str], ...] = (
+    ("users", "users_ids.txt"),
+    ("packages", "packages_*.txt"),
+    ("services", "running_services.txt"),
+    ("device_admins", "device_admins.txt"),
+    ("special_access", "special_access.txt"),
+    ("privacy_settings", "privacy_settings.txt"),
+)
+
+BASE_SAFE_ENV_VARS: frozenset[str] = frozenset(
+    {
+        "PATH",
+        "SYSTEMROOT",
+        "COMSPEC",
+        "PATHEXT",
+        "WINDIR",
+        "TEMP",
+        "TMP",
+        "TMPDIR",
+        "HOME",
+        "USERPROFILE",
+        "HOMEDRIVE",
+        "HOMEPATH",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "XDG_CONFIG_HOME",
+        "XDG_CACHE_HOME",
+        "XDG_DATA_HOME",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "TERM",
+        "NO_COLOR",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "NO_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "no_proxy",
+    }
 )
 
 
-def load_audit_bundle(audit_dir: Path) -> str:
-    files: list[Path] = []
-    for pattern in AUDIT_FILE_PATTERNS:
-        files.extend(sorted(audit_dir.glob(pattern)))
+@dataclass(frozen=True, slots=True)
+class BundlePreview:
+    categories: tuple[str, ...]
+    files: tuple[str, ...]
+    excluded_categories: tuple[str, ...]
+    redacted_fields: tuple[str, ...]
+    total_bytes: int
 
-    if not files:
+
+@dataclass(frozen=True, slots=True)
+class ProviderSummary:
+    name: str
+    kind: str
+    destination: str
+    model: str | None
+
+
+def describe_provider(agent_name: str, agent_cfg: AgentConfig) -> ProviderSummary:
+    if isinstance(agent_cfg, ApiAgentConfig):
+        destination = agent_cfg.base_url or DEFAULT_BASE_URLS[agent_cfg.kind]
+        return ProviderSummary(
+            name=agent_name,
+            kind=agent_cfg.kind,
+            destination=destination,
+            model=agent_cfg.model,
+        )
+    return ProviderSummary(
+        name=agent_name,
+        kind="cli",
+        destination=f"CLI: {agent_cfg.command[0]}",
+        model=None,
+    )
+
+
+def build_agent_env(
+    agent: CliAgentConfig,
+    parent_env: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """Filter parent environment to OS essentials + explicit per-agent pass_env allowlist."""
+    source = os.environ if parent_env is None else parent_env
+    allowed = BASE_SAFE_ENV_VARS | set(agent.pass_env)
+    env = {k: v for k, v in source.items() if k in allowed}
+    env.update(agent.env)
+    return env
+
+
+def _redact_line(line: str, targets: set[str], redacted_values: set[str]) -> str:
+    if "=" not in line:
+        return line
+    key_part, val_part = line.split("=", 1)
+    key = key_part.strip()
+    short_key = key.split(".")[-1]
+    if key not in targets and short_key not in targets:
+        return line
+    val = val_part.strip()
+    if val and val not in ("null", "none", "<unreadable>", "[REDACTED]"):
+        redacted_values.add(val)
+    return f"{key_part}=[REDACTED]"
+
+
+def redact_bundle_content(content: str, redact_fields: Collection[str]) -> tuple[str, set[str]]:
+    """Redact matching key=value fields and return sanitized text plus redacted raw values."""
+    targets = {field.strip() for field in redact_fields if field.strip()}
+    if not targets:
+        return content, set()
+    redacted_values: set[str] = set()
+    lines = [_redact_line(line, targets, redacted_values) for line in content.splitlines()]
+    return "\n".join(lines), redacted_values
+
+
+def _collect_bundle_sections(
+    audit_dir: Path,
+    exclude_categories: Collection[str] = (),
+    redact_fields: Collection[str] = (),
+) -> tuple[list[tuple[str, Path, str]], set[str], list[str]]:
+    excluded = {cat.strip() for cat in exclude_categories if cat.strip()}
+    sections: list[tuple[str, Path, str]] = []
+    redacted_values: set[str] = set()
+    active_categories: list[str] = []
+
+    for category, pattern in AUDIT_CATEGORIES:
+        if category in excluded:
+            continue
+        matched = sorted(audit_dir.glob(pattern))
+        if matched:
+            active_categories.append(category)
+        for path in matched:
+            raw = path.read_text(encoding="utf-8").strip()
+            sanitized, vals = redact_bundle_content(raw, redact_fields)
+            redacted_values.update(vals)
+            sections.append((category, path, sanitized))
+
+    if not sections:
         raise FileNotFoundError(t("errors.no_audit_files", audit_dir=audit_dir))
+    return sections, redacted_values, active_categories
 
-    sections: list[str] = []
-    for path in files:
-        content = path.read_text(encoding="utf-8").strip()
-        sections.append(f'<file name="{path.name}">\n{content}\n</file>')
-    return "\n\n".join(sections)
+
+def describe_audit_bundle(
+    audit_dir: Path,
+    exclude_categories: Collection[str] = (),
+    redact_fields: Collection[str] = (),
+) -> BundlePreview:
+    sections, _, active_categories = _collect_bundle_sections(
+        audit_dir,
+        exclude_categories=exclude_categories,
+        redact_fields=redact_fields,
+    )
+    rendered = "\n\n".join(
+        f'<file name="{path.name}">\n{content}\n</file>' for _, path, content in sections
+    )
+    return BundlePreview(
+        categories=tuple(active_categories),
+        files=tuple(path.name for _, path, _ in sections),
+        excluded_categories=tuple(sorted({c for c in exclude_categories if c.strip()})),
+        redacted_fields=tuple(sorted({f for f in redact_fields if f.strip()})),
+        total_bytes=len(rendered.encode("utf-8")),
+    )
+
+
+def load_audit_bundle(
+    audit_dir: Path,
+    exclude_categories: Collection[str] = (),
+    redact_fields: Collection[str] = (),
+) -> str:
+    sections, _, _ = _collect_bundle_sections(
+        audit_dir,
+        exclude_categories=exclude_categories,
+        redact_fields=redact_fields,
+    )
+    return "\n\n".join(
+        f'<file name="{path.name}">\n{content}\n</file>' for _, path, content in sections
+    )
 
 
 def resolve_prompt_path(explicit: Path | None = None) -> Path:
@@ -53,11 +209,30 @@ def resolve_prompt_path(explicit: Path | None = None) -> Path:
     return Path(str(files("adb_debloat_wizard").joinpath("prompt.md")))
 
 
+def _scrub_redacted_values(text: str, redacted_values: Collection[str]) -> str:
+    cleaned = text
+    for secret in sorted(redacted_values, key=len, reverse=True):
+        if secret:
+            cleaned = cleaned.replace(secret, "[REDACTED]")
+    return cleaned
+
+
 def build_prompt(
-    base_prompt: Path | None, audit_dir: Path, feedback_error: str | None = None
+    base_prompt: Path | None,
+    audit_dir: Path,
+    feedback_error: str | None = None,
+    exclude_categories: Collection[str] = (),
+    redact_fields: Collection[str] = (),
 ) -> str:
     schema = json.dumps(AuditReport.model_json_schema(), indent=2)
-    bundle = load_audit_bundle(audit_dir)
+    sections, redacted_values, _ = _collect_bundle_sections(
+        audit_dir,
+        exclude_categories=exclude_categories,
+        redact_fields=redact_fields,
+    )
+    bundle = "\n\n".join(
+        f'<file name="{path.name}">\n{content}\n</file>' for _, path, content in sections
+    )
     prompt_path = resolve_prompt_path(base_prompt)
 
     prompt = (
@@ -71,9 +246,10 @@ def build_prompt(
         f"### Audit Data\n{bundle}\n"
     )
     if feedback_error:
+        safe_feedback = _scrub_redacted_values(feedback_error, redacted_values)
         prompt += (
             "\n### Previous Attempt Validation Error (FIX THIS)\n"
-            f"{feedback_error}\n"
+            f"{safe_feedback}\n"
             "Return corrected raw JSON only.\n"
         )
     return prompt
@@ -150,7 +326,7 @@ def _run_cli_agent_once(agent: CliAgentConfig, prompt: str, audit_dir: Path) -> 
         cmd = _build_agent_command(
             binary, agent, prompt, prompt_file, output_file, schema_file, audit_dir
         )
-        env = {**os.environ, **agent.env}
+        env = build_agent_env(agent)
 
         proc = subprocess.run(
             cmd,
@@ -197,12 +373,20 @@ def run_agent_with_retry(
     base_prompt: Path | None,
     audit_dir: Path,
     retries: int,
+    exclude_categories: Collection[str] = (),
+    redact_fields: Collection[str] = (),
 ) -> AuditReport:
     console.print(Panel.fit(t("step34.panel", agent=agent_name)))
 
     last_error: str | None = None
     for attempt in range(1, retries + 2):
-        prompt = build_prompt(base_prompt, audit_dir, feedback_error=last_error)
+        prompt = build_prompt(
+            base_prompt,
+            audit_dir,
+            feedback_error=last_error,
+            exclude_categories=exclude_categories,
+            redact_fields=redact_fields,
+        )
         console.print(t("step34.running", agent=agent_name, attempt=attempt, total=retries + 1))
 
         try:
