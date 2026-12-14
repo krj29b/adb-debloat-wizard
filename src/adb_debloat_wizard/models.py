@@ -60,10 +60,18 @@ class ApiAgentConfig(BaseModel):
 type AgentConfig = CliAgentConfig | ApiAgentConfig
 
 
+class HistoryConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = False
+    include_reasons: bool = False
+
+
 class WrapperConfig(BaseModel):
     language: str = "en"
     active_agent: str
     agents: dict[str, AgentConfig]
+    history: HistoryConfig = Field(default_factory=HistoryConfig)
 
     @model_validator(mode="after")
     def check_active_exists(self) -> WrapperConfig:
@@ -189,11 +197,16 @@ def _collect_packages_by_profile(audit_dir: Path) -> dict[str, set[str]]:
     return packages_by_profile
 
 
-def _collect_known_profiles(audit_dir: Path) -> set[str]:
+def load_known_profiles(audit_dir: Path) -> set[str]:
+    """Return normalized profile labels (e.g. 'u0', 'u10') from users_ids.txt."""
     users_file = audit_dir / "users_ids.txt"
     if not users_file.exists():
         return set()
     return {f"u{token}" for token in re.findall(r"\b\d+\b", users_file.read_text(encoding="utf-8"))}
+
+
+def _collect_known_profiles(audit_dir: Path) -> set[str]:
+    return load_known_profiles(audit_dir)
 
 
 def _check_profiles_exist(

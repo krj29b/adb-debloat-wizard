@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import argparse
+import sqlite3
 import sys
 from collections.abc import Sequence
+from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
+from uuid import uuid4
 
 import questionary
 import yaml
@@ -27,6 +30,12 @@ from adb_debloat_wizard.agent import (
     describe_audit_bundle,
     describe_provider,
     run_agent_with_retry,
+)
+from adb_debloat_wizard.diff import DiffDeviceMismatchError, diff_snapshots
+from adb_debloat_wizard.history import (
+    build_audit_snapshot,
+    compute_prompt_template_hash,
+    parse_prune_cutoff,
 )
 from adb_debloat_wizard.i18n import console, detect_initial_language, set_language, t
 from adb_debloat_wizard.models import (
@@ -52,12 +61,18 @@ from adb_debloat_wizard.planner import (
     verify_imported_dump_for_writes,
 )
 from adb_debloat_wizard.presentation import (
+    print_audit_detail,
+    print_db_check,
+    print_devices_table,
+    print_diff_summary,
     print_disable_results,
     print_hardening_results,
+    print_history_table,
     print_planned_disable,
     print_planned_hardening,
     print_planned_restrict,
     print_provider_preview,
+    print_prune_preview,
     print_report_tables,
     print_restrict_results,
     print_rollback_dry_run,
@@ -73,6 +88,29 @@ from adb_debloat_wizard.recovery import (
     discover_latest_recovery_file,
     execute_rollback_record,
     load_recovery_record,
+)
+from adb_debloat_wizard.storage import (
+    BackupExistsError,
+    MissingIdentityKeyError,
+    SchemaVersionError,
+    StorageError,
+    backup_database,
+    check_database,
+    compute_serial_hmac,
+    connect_read_only,
+    connect_read_write,
+    ensure_schema,
+    execute_prune,
+    get_audit_snapshot,
+    get_latest_two_audits,
+    list_audits,
+    list_devices,
+    load_installation_key_readonly,
+    load_or_create_installation_key,
+    preview_prune,
+    resolve_db_path,
+    resolve_key_path,
+    save_audit_snapshot,
 )
 
 __all__ = ["is_potentially_critical", "main", "parse_args", "render_markdown"]
@@ -340,11 +378,7 @@ def execute_hardening(
     return result.entries
 
 
-def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description=t("cli.description"))
-    parser.add_argument("--lang", type=str, default=None, help=t("cli.lang_help"))
-    sub = parser.add_subparsers(dest="command", required=True)
-
+def _add_audit_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     p_audit = sub.add_parser("audit", help=t("cli.audit_help"))
     p_audit.add_argument("--lang", type=str, default=argparse.SUPPRESS, help=t("cli.lang_help"))
     p_audit.add_argument(
@@ -370,6 +404,75 @@ def parse_args() -> argparse.Namespace:
     )
     p_audit.add_argument("--retries", type=int, default=1, help=t("cli.retries_help"))
     p_audit.add_argument("--dry-run", action="store_true", help=t("cli.dry_run_audit_help"))
+    p_audit.add_argument("--db", type=Path, default=None, help=t("cli.db_help"))
+    hist_grp = p_audit.add_mutually_exclusive_group()
+    hist_grp.add_argument(
+        "--history",
+        dest="history",
+        action="store_true",
+        default=None,
+        help=t("cli.history_flag_help"),
+    )
+    hist_grp.add_argument(
+        "--no-history", dest="history", action="store_false", help=t("cli.no_history_flag_help")
+    )
+
+
+def _add_history_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    p_dev = sub.add_parser("devices", help=t("cli.devices_help"))
+    p_dev.add_argument("--lang", type=str, default=argparse.SUPPRESS, help=t("cli.lang_help"))
+    p_dev.add_argument("--db", type=Path, default=None, help=t("cli.db_help"))
+
+    p_hist = sub.add_parser("history", help=t("cli.history_help"))
+    p_hist.add_argument("--lang", type=str, default=argparse.SUPPRESS, help=t("cli.lang_help"))
+    p_hist.add_argument("--db", type=Path, default=None, help=t("cli.db_help"))
+    p_hist.add_argument("--device", type=str, default=None, help=t("cli.device_id_help"))
+    p_hist.add_argument("--limit", type=int, default=20, help=t("cli.limit_help"))
+
+    p_show = sub.add_parser("show", help=t("cli.show_help"))
+    p_show.add_argument("--lang", type=str, default=argparse.SUPPRESS, help=t("cli.lang_help"))
+    p_show.add_argument("--db", type=Path, default=None, help=t("cli.db_help"))
+    p_show.add_argument("audit_id", type=str, help=t("cli.audit_id_help"))
+
+    p_diff = sub.add_parser("diff", help=t("cli.diff_help"))
+    p_diff.add_argument("--lang", type=str, default=argparse.SUPPRESS, help=t("cli.lang_help"))
+    p_diff.add_argument("--db", type=Path, default=None, help=t("cli.db_help"))
+    p_diff.add_argument("--device", type=str, default=None, help=t("cli.device_id_help"))
+    p_diff.add_argument("--last", action="store_true", help=t("cli.diff_last_help"))
+    p_diff.add_argument("audit_ids", nargs="*", help=t("cli.diff_audits_help"))
+
+
+def _add_db_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    p_db = sub.add_parser("db", help=t("cli.db_cmd_help"))
+    p_db.add_argument("--lang", type=str, default=argparse.SUPPRESS, help=t("cli.lang_help"))
+    db_sub = p_db.add_subparsers(dest="db_command", required=True)
+
+    p_chk = db_sub.add_parser("check", help=t("cli.db_check_help"))
+    p_chk.add_argument("--lang", type=str, default=argparse.SUPPRESS, help=t("cli.lang_help"))
+    p_chk.add_argument("--db", type=Path, default=None, help=t("cli.db_help"))
+
+    p_bak = db_sub.add_parser("backup", help=t("cli.db_backup_help"))
+    p_bak.add_argument("--lang", type=str, default=argparse.SUPPRESS, help=t("cli.lang_help"))
+    p_bak.add_argument("--db", type=Path, default=None, help=t("cli.db_help"))
+    p_bak.add_argument("output_path", type=Path, help=t("cli.db_backup_out_help"))
+
+    p_prune = db_sub.add_parser("prune", help=t("cli.db_prune_help"))
+    p_prune.add_argument("--lang", type=str, default=argparse.SUPPRESS, help=t("cli.lang_help"))
+    p_prune.add_argument("--db", type=Path, default=None, help=t("cli.db_help"))
+    p_prune.add_argument("--device", type=str, default=None, help=t("cli.device_id_help"))
+    p_prune.add_argument("--before", type=str, default=None, help=t("cli.db_prune_before_help"))
+    p_prune.add_argument(
+        "--delete-device", action="store_true", help=t("cli.db_prune_delete_device_help")
+    )
+    p_prune.add_argument("--dry-run", action="store_true", help=t("cli.db_prune_dry_run_help"))
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=t("cli.description"))
+    parser.add_argument("--lang", type=str, default=None, help=t("cli.lang_help"))
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    _add_audit_parser(sub)
 
     p_harden = sub.add_parser("harden", help=t("cli.harden_help"))
     p_harden.add_argument("--lang", type=str, default=argparse.SUPPRESS, help=t("cli.lang_help"))
@@ -379,6 +482,9 @@ def parse_args() -> argparse.Namespace:
     p_rb.add_argument("--lang", type=str, default=argparse.SUPPRESS, help=t("cli.lang_help"))
     p_rb.add_argument("file", type=Path, nargs="?", default=None, help=t("cli.rollback_file_help"))
     p_rb.add_argument("--dry-run", action="store_true", help=t("cli.dry_run_rollback_help"))
+
+    _add_history_parsers(sub)
+    _add_db_parser(sub)
 
     return parser.parse_args()
 
@@ -467,9 +573,69 @@ def _resolve_agent_config(
     return agent_name, agent_cfg
 
 
+def _resolve_history_preference(args: argparse.Namespace, cfg: WrapperConfig) -> bool:
+    history_flag = getattr(args, "history", None)
+    if args.skip_dump is not None:
+        if history_flag is True:
+            console.print(t("history.skip_dump_not_saved"))
+        return False
+    if history_flag is not None:
+        return bool(history_flag)
+    if args.dry_run:
+        return False
+    return cfg.history.enabled
+
+
+def _persist_audit_history(
+    *,
+    audit_id: str,
+    audit_dir: Path,
+    report: AuditReport,
+    serial: str,
+    agent_name: str,
+    agent_cfg: ApiAgentConfig | object,
+    prompt_path: Path | None,
+    include_reasons: bool,
+    db_override: Path | None,
+) -> None:
+    db_path = resolve_db_path(db_override)
+    key_path = resolve_key_path(data_dir=db_path.parent if db_override is not None else None)
+    provider_summary = describe_provider(agent_name, agent_cfg)  # type: ignore[arg-type]
+    prompt_hash = compute_prompt_template_hash(prompt_path)
+    snapshot = build_audit_snapshot(
+        audit_dir,
+        report,
+        audit_id=audit_id,
+        source="live",
+        provider=provider_summary.name,
+        model=provider_summary.model,
+        prompt_template_hash=prompt_hash,
+        include_reasons=include_reasons,
+    )
+    try:
+        key = load_or_create_installation_key(key_path, db_path=db_path)
+        serial_hmac = compute_serial_hmac(serial, key)
+        conn, _ = connect_read_write(db_path)
+        try:
+            ensure_schema(conn, db_path=db_path)
+            result = save_audit_snapshot(conn, snapshot, serial_hmac=serial_hmac)
+        finally:
+            conn.close()
+        console.print(
+            t("history.audit_saved", audit_id=result.audit_id, device_id=result.device_id)
+        )
+    except MissingIdentityKeyError:
+        console.print(t("history.save_failed_missing_key", key_path=key_path))
+    except (StorageError, sqlite3.Error, OSError, ValueError) as exc:
+        console.print(t("history.save_failed", error=exc))
+
+
 def _run_audit_command(args: argparse.Namespace) -> None:
     cfg = WrapperConfig.model_validate(yaml.safe_load(args.config.read_text(encoding="utf-8")))
     set_language(args.lang or cfg.language)
+
+    save_history = _resolve_history_preference(args, cfg)
+    audit_id = str(uuid4())
 
     agent_name, agent_cfg = _resolve_agent_config(cfg, args)
     audit_dir, adb, serial = _prepare_audit_source(args)
@@ -491,6 +657,18 @@ def _run_audit_command(args: argparse.Namespace) -> None:
         redact_fields=redact_fields,
     )
     _write_audit_artifacts(audit_dir, report)
+    if save_history and serial is not None:
+        _persist_audit_history(
+            audit_id=audit_id,
+            audit_dir=audit_dir,
+            report=report,
+            serial=serial,
+            agent_name=agent_name,
+            agent_cfg=agent_cfg,
+            prompt_path=args.prompt,
+            include_reasons=cfg.history.include_reasons,
+            db_override=getattr(args, "db", None),
+        )
 
     plan = build_action_plan(report, audit_dir)
     if plan.conflicts:
@@ -524,20 +702,219 @@ def _run_audit_command(args: argparse.Namespace) -> None:
     )
 
 
+def _missing_key_hint(db_override: Path | None) -> Path | None:
+    db_path = resolve_db_path(db_override)
+    key_path = resolve_key_path(data_dir=db_path.parent if db_override is not None else None)
+    try:
+        key = load_installation_key_readonly(key_path)
+    except StorageError:
+        return key_path
+    return key_path if key is None else None
+
+
+def _open_readonly_checked(db_override: Path | None) -> sqlite3.Connection:
+    db_path = resolve_db_path(db_override)
+    conn = connect_read_only(db_path)
+    try:
+        row = conn.execute("PRAGMA user_version").fetchone()
+        version = int(row[0]) if row is not None else 0
+        if version > 1:
+            raise SchemaVersionError(
+                f"Database schema version {version} is newer than supported v1."
+            )
+    except Exception:
+        conn.close()
+        raise
+    return conn
+
+
+def _run_devices_command(args: argparse.Namespace) -> None:
+    db_path = resolve_db_path(args.db)
+    if not db_path.exists():
+        print_devices_table([])
+        return
+    try:
+        with closing(_open_readonly_checked(args.db)) as conn:
+            devices = list_devices(conn)
+    except (StorageError, sqlite3.Error, OSError) as exc:
+        console.print(t("history.db_error", error=exc))
+        sys.exit(EXIT_ERROR)
+    print_devices_table(devices, missing_key_path=_missing_key_hint(args.db))
+
+
+def _run_history_command(args: argparse.Namespace) -> None:
+    db_path = resolve_db_path(args.db)
+    if not db_path.exists():
+        print_history_table([])
+        return
+    try:
+        with closing(_open_readonly_checked(args.db)) as conn:
+            audits = list_audits(conn, device_id=args.device, limit=args.limit)
+    except (StorageError, sqlite3.Error, OSError, ValueError) as exc:
+        console.print(t("history.db_error", error=exc))
+        sys.exit(EXIT_ERROR)
+    print_history_table(audits, missing_key_path=_missing_key_hint(args.db))
+
+
+def _run_show_command(args: argparse.Namespace) -> None:
+    db_path = resolve_db_path(args.db)
+    if not db_path.exists():
+        console.print(t("history.db_not_found", path=db_path))
+        sys.exit(EXIT_ERROR)
+    try:
+        with closing(_open_readonly_checked(args.db)) as conn:
+            stored = get_audit_snapshot(conn, args.audit_id)
+    except (StorageError, sqlite3.Error, OSError) as exc:
+        console.print(t("history.db_error", error=exc))
+        sys.exit(EXIT_ERROR)
+    print_audit_detail(stored, missing_key_path=_missing_key_hint(args.db))
+
+
+def _validate_diff_args(args: argparse.Namespace) -> bool:
+    if args.last:
+        return args.device is not None and not args.audit_ids
+    return args.device is None and len(args.audit_ids) == 2
+
+
+def _run_diff_command(args: argparse.Namespace) -> None:
+    db_path = resolve_db_path(args.db)
+    if not db_path.exists():
+        console.print(t("history.db_not_found", path=db_path))
+        sys.exit(EXIT_ERROR)
+    if not _validate_diff_args(args):
+        console.print(t("diff.invalid_args"))
+        sys.exit(EXIT_ERROR)
+    try:
+        with closing(_open_readonly_checked(args.db)) as conn:
+            if args.last:
+                assert args.device is not None
+                before, after = get_latest_two_audits(conn, args.device)
+            else:
+                before = get_audit_snapshot(conn, args.audit_ids[0])
+                after = get_audit_snapshot(conn, args.audit_ids[1])
+        diff = diff_snapshots(before, after)
+    except (StorageError, DiffDeviceMismatchError, sqlite3.Error, OSError) as exc:
+        console.print(t("history.db_error", error=exc))
+        sys.exit(EXIT_ERROR)
+    print_diff_summary(diff)
+
+
+def _run_db_check(args: argparse.Namespace) -> None:
+    db_path = resolve_db_path(args.db)
+    if not db_path.exists():
+        console.print(t("history.db_not_found", path=db_path))
+        sys.exit(EXIT_ERROR)
+    key_path = resolve_key_path(data_dir=db_path.parent if args.db is not None else None)
+    try:
+        report = check_database(db_path, key_path=key_path)
+    except (StorageError, sqlite3.Error, OSError) as exc:
+        console.print(t("history.db_error", error=exc))
+        sys.exit(EXIT_ERROR)
+    print_db_check(report)
+    if not report.ok:
+        sys.exit(EXIT_ERROR)
+
+
+def _run_db_backup(args: argparse.Namespace) -> None:
+    db_path = resolve_db_path(args.db)
+    if not db_path.exists():
+        console.print(t("history.db_not_found", path=db_path))
+        sys.exit(EXIT_ERROR)
+    key_path = resolve_key_path(data_dir=db_path.parent if args.db is not None else None)
+    try:
+        report = backup_database(db_path, args.output_path, key_path=key_path)
+    except BackupExistsError:
+        console.print(t("db.backup_exists", path=args.output_path))
+        sys.exit(EXIT_ERROR)
+    except (StorageError, sqlite3.Error, OSError) as exc:
+        console.print(t("history.db_error", error=exc))
+        sys.exit(EXIT_ERROR)
+    console.print(
+        t(
+            "db.backup_saved",
+            path=report.db_path,
+            devices=report.device_count,
+            audits=report.audit_count,
+        )
+    )
+
+
+def _run_db_prune(args: argparse.Namespace) -> None:
+    db_path = resolve_db_path(args.db)
+    if not db_path.exists():
+        console.print(t("history.db_not_found", path=db_path))
+        sys.exit(EXIT_ERROR)
+    try:
+        cutoff = parse_prune_cutoff(args.before) if args.before is not None else None
+        with closing(_open_readonly_checked(args.db)) as ro_conn:
+            preview = preview_prune(
+                ro_conn,
+                device_id=args.device,
+                before=cutoff,
+                delete_device=args.delete_device,
+            )
+    except (StorageError, sqlite3.Error, OSError, ValueError) as exc:
+        console.print(t("history.db_error", error=exc))
+        sys.exit(EXIT_ERROR)
+
+    print_prune_preview(preview, cutoff=cutoff, dry_run=args.dry_run)
+    if args.dry_run or (
+        preview.audit_count == 0 and not (args.delete_device and preview.device_ids)
+    ):
+        return
+    if not questionary.confirm(t("db.prune_confirm"), default=False).ask():
+        console.print(t("db.prune_cancelled"))
+        return
+
+    try:
+        conn, _ = connect_read_write(db_path)
+        try:
+            ensure_schema(conn, db_path=db_path)
+            result = execute_prune(
+                conn,
+                device_id=args.device,
+                before=cutoff,
+                delete_device=args.delete_device,
+            )
+        finally:
+            conn.close()
+    except (StorageError, sqlite3.Error, OSError, ValueError) as exc:
+        console.print(t("history.db_error", error=exc))
+        sys.exit(EXIT_ERROR)
+    console.print(t("db.prune_done", devices=result.deleted_devices, audits=result.deleted_audits))
+    console.print(t("db.prune_survivors_notice"))
+
+
+def _run_db_command(args: argparse.Namespace) -> None:
+    handlers = {
+        "check": _run_db_check,
+        "backup": _run_db_backup,
+        "prune": _run_db_prune,
+    }
+    handlers[args.db_command](args)
+
+
 def main() -> None:
     set_language(detect_initial_language(sys.argv[1:]), warn_missing=False)
     args = parse_args()
+    if getattr(args, "lang", None):
+        set_language(args.lang)
 
     if args.command == "rollback":
-        if args.lang:
-            set_language(args.lang)
         run_rollback(args.file, dry_run=args.dry_run)
         return
-
     if args.command == "harden":
-        if args.lang:
-            set_language(args.lang)
         _run_harden_command(dry_run=args.dry_run)
         return
+    if args.command == "audit":
+        _run_audit_command(args)
+        return
 
-    _run_audit_command(args)
+    history_handlers = {
+        "devices": _run_devices_command,
+        "history": _run_history_command,
+        "show": _run_show_command,
+        "diff": _run_diff_command,
+        "db": _run_db_command,
+    }
+    history_handlers[args.command](args)

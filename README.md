@@ -102,6 +102,8 @@ uv run wizard.py audit [OPTIONS]
 | `--redact FIELD` | `None` | Redact a setting or special-access field before sending to AI and across retry prompts (repeatable). |
 | `--retries N` | `1` | Number of retry attempts if Pydantic/dump validation fails. |
 | `--dry-run` | `False` | Skip device modifications (still sends the previewed audit bundle to the selected AI agent unless cancelled). |
+| `--history` / `--no-history` | Opt-out (`False`) | Save (or skip saving) the validated pre-change snapshot to local SQLite history. `--dry-run` skips saving unless `--history` is passed; `--skip-dump` is not auto-saved. |
+| `--db PATH` | Per-user default | Override the SQLite history database path. |
 
 ### `harden` Subcommand
 
@@ -133,6 +135,35 @@ uv run wizard.py rollback [OPTIONS] [FILE]
 | `0` | All entries restored (including verified idempotent no-ops), `--dry-run`, or user-cancelled. |
 | `1` | Missing/invalid rollback file, missing `adb`, or target device serial unavailable/mismatched. |
 | `2` | Rollback finished incomplete (one or more entries `failed`, `conflict`, or `uncertain`). |
+
+### Offline History & Maintenance Subcommands (`devices`, `history`, `show`, `diff`, `db`)
+
+All history inspection, comparison, and maintenance commands work offline without `adb`, provider credentials, or `config.yml`. Empty read queries never create a database or identity key.
+
+```bash
+# List recorded devices (identified by random UUID, never raw ADB serial)
+uv run wizard.py devices
+
+# List recent audit snapshots (optionally filtered by device UUID or unambiguous prefix)
+uv run wizard.py history --device DEVICE_ID --limit 20
+
+# Inspect one recorded snapshot (profiles, coverage, packages, findings)
+uv run wizard.py show AUDIT_ID
+
+# Compare the two most recent audits of a device, or any two audits of the same device
+uv run wizard.py diff --device DEVICE_ID --last
+uv run wizard.py diff AUDIT_ID_1 AUDIT_ID_2
+
+# Run integrity, schema-version, and foreign-key checks
+uv run wizard.py db check
+
+# Create a verified online SQLite backup (refuses to overwrite an existing file)
+uv run wizard.py db backup /path/to/history-backup.sqlite3
+
+# Preview and manually prune old history rows or delete one device's history
+uv run wizard.py db prune --device DEVICE_ID --before 2026-01-01 --dry-run
+uv run wizard.py db prune --device DEVICE_ID --delete-device
+```
 
 ---
 
@@ -254,7 +285,17 @@ The default audit instructions are bundled inside the package at `src/adb_debloa
 ## Output Files & Privacy
 
 - `audits/audit_<timestamp>/` — contains the raw ADB dump files, `audit_result.json`, `audit_result.md`, and any `rollback_<timestamp>.json` created during that session.
-- **Privacy note**: `audits/`, `android_audit/`, `audit_result.*`, and `rollback_*.json` contain your device serial number and personal installed app list. They are listed in `.gitignore` and should never be committed to version control.
+- **Recovery JSON remains authoritative**: `audits/recovery/rollback_*.json` stays completely independent of SQLite. A missing, locked, corrupt, or newer SQLite database never blocks emergency `rollback`, and historical recommendations never authorize device modifications.
+- **Local SQLite History & Key Paths (opt-in)**:
+  - **Linux**: `$XDG_DATA_HOME/adb-debloat-wizard/history.sqlite3` (default `~/.local/share/adb-debloat-wizard/history.sqlite3`), installation key in `$XDG_CONFIG_HOME/adb-debloat-wizard/installation.key` (`~/.config/adb-debloat-wizard/installation.key`).
+  - **macOS**: `~/Library/Application Support/adb-debloat-wizard/history.sqlite3`, key in `~/Library/Application Support/adb-debloat-wizard/keys/installation.key`.
+  - **Windows**: `%LOCALAPPDATA%/adb-debloat-wizard/history.sqlite3`, key in `%LOCALAPPDATA%/adb-debloat-wizard/keys/installation.key`.
+  - Override via `ADB_DEBLOAT_WIZARD_DATA_DIR` / `ADB_DEBLOAT_WIZARD_KEY_PATH` or `--db PATH`.
+- **History Privacy & Key Recovery**:
+  - Device matching hashes the verified ADB serial with HMAC-SHA-256 using the separate `installation.key`; raw serials, API keys, and raw prompt text are excluded from SQLite, and free-text finding reasons are omitted by default (`history.include_reasons: false`).
+  - **Standard SQLite files are unencrypted**, and package names themselves reveal personal app usage. Existing raw `audits/`, `android_audit/`, and `rollback_*.json` files still contain device serials and are unaffected by `history` opt-out or `db prune`.
+  - Back up `installation.key` separately from `db backup` output: restoring a database without its matching key supports offline browsing by UUID, while automatic device matching stays suspended until the original key is restored.
+- **Privacy note**: `audits/`, `android_audit/`, `audit_result.*`, `rollback_*.json`, `*.sqlite3*`, and `installation.key` are listed in `.gitignore` and should never be committed to version control.
 
 ---
 
@@ -268,6 +309,8 @@ src/adb_debloat_wizard/
 ├── adb.py          # Bounded-timeout ADB runner, strict state readers & read-only dump
 ├── agent.py        # Filtered CLI runner, provider preview, redaction & retry loop
 ├── cli.py          # Command routing, prompt orchestration & CLI exit-code handling
+├── diff.py         # Pure snapshot comparison (profiles, coverage, states, versions, findings)
+├── history.py      # Immutable audit snapshot models & dump-to-snapshot conversion
 ├── i18n.py         # importlib.resources YAML locale loader & --lang detection
 ├── llm_api.py      # Direct HTTP LLM API clients (OpenAI-compat, Anthropic, Gemini)
 ├── locales/        # Packaged translation catalogs (en, pl, de, fr, it, es)
@@ -276,7 +319,8 @@ src/adb_debloat_wizard/
 ├── planner.py      # Deterministic eligibility checks, conflicts & imported dump guards
 ├── presentation.py # Rich terminal tables, previews, workflow output & Markdown rendering
 ├── prompt.md       # Bundled default audit prompt
-└── recovery.py     # Atomic pre-write recovery journal, migration & reconciliation
+├── recovery.py     # Atomic pre-write recovery journal, migration & reconciliation
+└── storage/        # Local SQLite history engine (database, migrations, identity, history)
 wizard.py           # Standalone PEP 723 launcher (delegates to adb_debloat_wizard.cli)
 ```
 

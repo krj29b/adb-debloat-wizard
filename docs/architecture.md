@@ -28,6 +28,14 @@ flowchart TD
     CLI --> Ops["operations.py (prompt-free workflows)"]
     CLI --> Recovery["recovery.py (journal & reconciliation)"]
     CLI --> ADB["adb.py (bounded ADB & state readers)"]
+    CLI --> History["history.py (immutable snapshots)"]
+    CLI --> Diff["diff.py (pure snapshot diff)"]
+    CLI --> Storage["storage/ (SQLite history, identity, migrations)"]
+
+    Storage --> History
+    Diff --> History
+    History --> Models
+    History --> Agent
 
     Agent --> LLM["llm_api.py (OpenAI, Anthropic, Gemini)"]
     Agent --> Models["models.py (Pydantic v2 schemas)"]
@@ -63,6 +71,9 @@ flowchart TD
 | `src/adb_debloat_wizard/planner.py` | Per-profile package state resolution (`dump_package_state`), `CRITICAL_PACKAGE_TOKENS` screening, conflict filtering (`build_action_plan`), and `--skip-dump --allow-writes` guard (`verify_imported_dump_for_writes`). |
 | `src/adb_debloat_wizard/operations.py` | Prompt-free execution workflows: `apply_disable_packages`, `filter_reversible_uninstalls`, `apply_uninstall_fallback`, `apply_restrict_packages`, and `apply_hardening_options`. |
 | `src/adb_debloat_wizard/recovery.py` | Exclusive transaction creation (`audits/recovery/`), `RecoveryJournal`, legacy v1 migration & `.v1.bak` backup, forward/rollback live reconciliation, and checkpointed multi-step restoration. |
+| `src/adb_debloat_wizard/history.py` | Pure immutable snapshot models (`AuditSnapshot`, `StoredAuditSnapshot`, `DeviceSummary`, `AuditSummary`), strict UTC/profile normalization, and `build_audit_snapshot()`. |
+| `src/adb_debloat_wizard/diff.py` | Pure snapshot comparison (`diff_snapshots`) distinguishing complete vs. partial coverage and unavailable profiles without SQLite or ADB calls. |
+| `src/adb_debloat_wizard/storage/` | Per-user SQLite history (`database.py`, `migrations.py`, `identity.py`, `history.py`) with WAL/fallback, verified backups, HMAC-SHA-256 device matching, and bounded transactions. |
 | `src/adb_debloat_wizard/adb.py` | Deferred `find_adb()`, timeout-bounded `run_adb_result()`/`run_adb()`, strict `require_adb_device()`, tri-state `ReadState[T]` readers, read-only `dump_android_state()`, `HARDENING_OPTIONS`, and explicit rollback command dispatch. |
 | `scripts/quality_gate.py` | Local/CI quality runner executing static checks concurrently before the offline `pytest` suite. |
 
@@ -190,6 +201,9 @@ stateDiagram-v2
 ## 5. Runtime Artifacts & Privacy Boundaries
 
 Runtime outputs are excluded from version control via `.gitignore` and enforced by `scripts/quality_gate.py` (`FORBIDDEN_TRACKED_RE`):
+
+- **Recovery JSON remains authoritative**: `audits/recovery/rollback_*.json` has zero dependency on SQLite (`recovery.py` and `cli.run_rollback()` never open the history database). A missing, locked, corrupt, or newer database never blocks rollback, and historical findings never authorize device writes.
+- **Per-user SQLite history & separate key**: `history.sqlite3` and `installation.key` live in per-user private OS directories (`storage/database.py`) with owner-only permissions and bounded `BEGIN IMMEDIATE` transactions.
 
 ```text
 audits/

@@ -11,6 +11,9 @@
 | `src/adb_debloat_wizard/adb.py` | Bounded ADB runner, tri-state readers, and dumps |
 | `src/adb_debloat_wizard/planner.py` | Deterministic eligibility, conflict checks, and write guards |
 | `src/adb_debloat_wizard/recovery.py` | Atomic recovery journal, reconciliation, and v1 migration |
+| `src/adb_debloat_wizard/history.py` | Immutable audit snapshot models and dump conversion |
+| `src/adb_debloat_wizard/diff.py` | Pure coverage-aware snapshot diffing |
+| `src/adb_debloat_wizard/storage/` | Per-user SQLite history, schema migrations, and HMAC device identity |
 | `src/adb_debloat_wizard/agent.py`, `src/adb_debloat_wizard/llm_api.py` | Isolated CLI/API LLM orchestration and retry loop |
 | `src/adb_debloat_wizard/models.py` | Pydantic v2 schemas and dump verification |
 | `src/adb_debloat_wizard/i18n.py`, `src/adb_debloat_wizard/locales/`, `src/adb_debloat_wizard/prompt.md` | Packaged YAML translations and bundled audit prompt |

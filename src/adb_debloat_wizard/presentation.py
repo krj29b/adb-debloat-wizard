@@ -10,6 +10,8 @@ from rich.table import Table
 
 from adb_debloat_wizard.adb import APPOPS_RESTRICT_OPS, HardeningOption, build_rollback_adb_commands
 from adb_debloat_wizard.agent import BundlePreview, ProviderSummary
+from adb_debloat_wizard.diff import SnapshotDiff
+from adb_debloat_wizard.history import AuditSummary, DeviceSummary, StoredAuditSnapshot
 from adb_debloat_wizard.i18n import console, t
 from adb_debloat_wizard.models import (
     AuditReport,
@@ -26,6 +28,8 @@ from adb_debloat_wizard.operations import (
     UninstallItemResult,
 )
 from adb_debloat_wizard.recovery import RollbackOutcome, RollbackSummary, summarize_record_actions
+from adb_debloat_wizard.storage.database import DatabaseCheckReport
+from adb_debloat_wizard.storage.history import PrunePreview
 
 
 def render_markdown(report: AuditReport) -> str:
@@ -389,3 +393,249 @@ def print_rollback_outcomes(summary: RollbackSummary) -> None:
     )
     if not summary.is_complete:
         console.print(t("rollback.incomplete_exit", code=summary.exit_code))
+
+
+def _maybe_warn_missing_key(missing_key_path: Path | None) -> None:
+    if missing_key_path is not None:
+        console.print(t("history.missing_key_warning", key_path=missing_key_path))
+
+
+def print_devices_table(
+    devices: Sequence[DeviceSummary], *, missing_key_path: Path | None = None
+) -> None:
+    _maybe_warn_missing_key(missing_key_path)
+    if not devices:
+        console.print(t("history.no_devices"))
+        return
+    tbl = Table(title=t("history.devices_title"), show_lines=False)
+    tbl.add_column(t("history.col_device_id"), style="bold", overflow="fold")
+    tbl.add_column(t("history.col_alias"))
+    tbl.add_column(t("history.col_audits"), justify="right")
+    tbl.add_column(t("history.col_first_audit"))
+    tbl.add_column(t("history.col_last_audit"))
+    for dev in devices:
+        tbl.add_row(
+            dev.device_id,
+            dev.alias or "-",
+            str(dev.audit_count),
+            dev.first_audit_at or "-",
+            dev.last_audit_at or "-",
+        )
+    console.print(tbl)
+
+
+def print_history_table(
+    audits: Sequence[AuditSummary], *, missing_key_path: Path | None = None
+) -> None:
+    _maybe_warn_missing_key(missing_key_path)
+    if not audits:
+        console.print(t("history.no_audits"))
+        return
+    tbl = Table(title=t("history.audits_title"), show_lines=False)
+    tbl.add_column(t("history.col_audit_id"), style="bold", overflow="fold")
+    tbl.add_column(t("history.col_device_id"), style="cyan", overflow="fold")
+    tbl.add_column(t("history.col_captured_at"))
+    tbl.add_column(t("history.col_source"))
+    tbl.add_column(t("history.col_provider"))
+    tbl.add_column(t("history.col_profiles"), justify="right")
+    tbl.add_column(t("history.col_packages"), justify="right")
+    tbl.add_column(t("history.col_findings"), justify="right")
+    for item in audits:
+        provider_label = item.provider or "-"
+        if item.model:
+            provider_label = f"{provider_label} ({item.model})"
+        tbl.add_row(
+            item.audit_id,
+            item.device_id,
+            item.captured_at,
+            item.source,
+            provider_label,
+            str(item.profile_count),
+            str(item.package_count),
+            str(item.finding_count),
+        )
+    console.print(tbl)
+
+
+def print_audit_detail(
+    stored: StoredAuditSnapshot, *, missing_key_path: Path | None = None
+) -> None:
+    _maybe_warn_missing_key(missing_key_path)
+    snap = stored.snapshot
+    console.print(
+        Panel.fit(
+            t(
+                "history.show_panel",
+                audit_id=snap.audit_id,
+                device_id=stored.device_id,
+                alias=stored.device_alias or "-",
+                captured_at=snap.captured_at,
+                recorded_at=snap.recorded_at,
+                source=snap.source,
+                provider=snap.provider or "-",
+                model=snap.model or "-",
+                wizard_version=snap.wizard_version,
+            )
+        )
+    )
+    prof_tbl = Table(title=t("history.profiles_title"), show_lines=False)
+    prof_tbl.add_column(t("report.col_profile"), style="cyan")
+    prof_tbl.add_column(t("history.col_coverage"))
+    prof_tbl.add_column(t("history.col_packages"), justify="right")
+    for prof in snap.profiles:
+        prof_tbl.add_row(f"u{prof.profile_id}", prof.coverage, str(len(prof.packages)))
+    console.print(prof_tbl)
+
+    if not snap.findings:
+        console.print(t("history.no_findings"))
+        return
+    find_tbl = Table(title=t("history.findings_title"), show_lines=False)
+    find_tbl.add_column(t("report.col_profile"), style="cyan")
+    find_tbl.add_column(t("report.col_package"), style="bold")
+    find_tbl.add_column(t("history.col_category"))
+    find_tbl.add_column(t("report.col_risk"))
+    for finding in snap.findings:
+        find_tbl.add_row(
+            f"u{finding.profile_id}",
+            finding.package,
+            finding.category,
+            finding.risk,
+        )
+    console.print(find_tbl)
+
+
+def _print_diff_profile_and_package_changes(diff: SnapshotDiff) -> None:
+    for prof in diff.profile_changes:
+        key = "diff.profile_added" if prof.kind == "added" else "diff.profile_unavailable"
+        console.print(t(key, profile=f"u{prof.profile_id}", count=prof.package_count))
+
+    for pkg in diff.package_changes:
+        if pkg.kind == "added":
+            console.print(
+                t(
+                    "diff.pkg_added",
+                    profile=f"u{pkg.profile_id}",
+                    package=pkg.package,
+                    state=pkg.after_state or "unknown",
+                )
+            )
+        elif pkg.kind == "removed":
+            console.print(
+                t(
+                    "diff.pkg_removed",
+                    profile=f"u{pkg.profile_id}",
+                    package=pkg.package,
+                    state=pkg.before_state or "unknown",
+                )
+            )
+        else:
+            console.print(
+                t("diff.pkg_unknown_coverage", profile=f"u{pkg.profile_id}", package=pkg.package)
+            )
+
+
+def _format_finding_pairs(pairs: tuple[tuple[str, str], ...]) -> str:
+    if not pairs:
+        return "-"
+    return ", ".join(f"{cat}:{risk}" for cat, risk in pairs)
+
+
+def _print_diff_state_and_version_changes(diff: SnapshotDiff) -> None:
+    for st in diff.state_changes:
+        console.print(
+            t(
+                "diff.state_changed",
+                profile=f"u{st.profile_id}",
+                package=st.package,
+                before=st.before_state,
+                after=st.after_state,
+            )
+        )
+    for ver in diff.version_changes:
+        console.print(
+            t(
+                "diff.version_changed",
+                profile=f"u{ver.profile_id}",
+                package=ver.package,
+                before=ver.before_code,
+                after=ver.after_code,
+                direction=ver.direction,
+            )
+        )
+
+
+def _print_diff_recommendation_changes(diff: SnapshotDiff) -> None:
+    before_ctx = f"{diff.before_provider or '-'}/{diff.before_model or '-'}"
+    after_ctx = f"{diff.after_provider or '-'}/{diff.after_model or '-'}"
+    for rec in diff.recommendation_changes:
+        console.print(
+            t(
+                "diff.recommendation_changed",
+                profile=f"u{rec.profile_id}",
+                package=rec.package,
+                before=_format_finding_pairs(rec.before_findings),
+                after=_format_finding_pairs(rec.after_findings),
+                before_ctx=before_ctx,
+                after_ctx=after_ctx,
+            )
+        )
+
+
+def print_diff_summary(diff: SnapshotDiff) -> None:
+    console.print(
+        Panel.fit(
+            t(
+                "diff.panel",
+                device_id=diff.device_id,
+                before_id=diff.before_audit_id,
+                before_at=diff.before_captured_at,
+                before_ctx=f"{diff.before_provider or '-'}/{diff.before_model or '-'}",
+                after_id=diff.after_audit_id,
+                after_at=diff.after_captured_at,
+                after_ctx=f"{diff.after_provider or '-'}/{diff.after_model or '-'}",
+            )
+        )
+    )
+    if not diff.has_changes:
+        console.print(t("diff.no_changes"))
+        return
+
+    _print_diff_profile_and_package_changes(diff)
+    _print_diff_state_and_version_changes(diff)
+    _print_diff_recommendation_changes(diff)
+
+
+def print_db_check(report: DatabaseCheckReport) -> None:
+    integrity = "ok" if report.integrity_ok else ", ".join(report.integrity_messages)
+    key_status = t("db.key_present") if report.key_present else t("db.key_missing")
+    console.print(
+        Panel.fit(
+            t(
+                "db.check_panel",
+                path=report.db_path,
+                version=report.schema_version,
+                journal=report.journal_mode,
+                integrity=integrity,
+                fk_violations=report.foreign_key_violations,
+                devices=report.device_count,
+                audits=report.audit_count,
+                key_status=key_status,
+            )
+        )
+    )
+
+
+def print_prune_preview(preview: PrunePreview, *, cutoff: str | None, dry_run: bool) -> None:
+    devices_str = ", ".join(preview.device_ids) if preview.device_ids else "-"
+    mode_key = "db.prune_dry_run" if dry_run else "db.prune_preview"
+    console.print(
+        t(
+            mode_key,
+            devices=devices_str,
+            cutoff=cutoff or "-",
+            audits=preview.audit_count,
+            profiles=preview.profile_count,
+            packages=preview.package_count,
+            findings=preview.finding_count,
+        )
+    )

@@ -35,12 +35,28 @@
     "tests/test_wizard.py",
 ]
 "src/adb_debloat_wizard/prompt.md" = ["tests/test_wizard.py"]
+"src/adb_debloat_wizard/storage/" = [
+    "tests/test_storage_core.py",
+    "tests/test_history_and_diff.py",
+    "tests/test_history_cli.py",
+]
+"src/adb_debloat_wizard/history.py" = [
+    "tests/test_history_and_diff.py",
+    "tests/test_history_cli.py",
+]
+"src/adb_debloat_wizard/diff.py" = [
+    "tests/test_history_and_diff.py",
+    "tests/test_history_cli.py",
+]
 "config.yml" = ["tests/test_wizard.py", "tests/test_llm_api.py"]
 
+"tests/test_history_and_diff.py" = ["tests/test_history_and_diff.py"]
+"tests/test_history_cli.py" = ["tests/test_history_cli.py"]
 "tests/test_llm_api.py" = ["tests/test_llm_api.py"]
 "tests/test_operations_and_cli.py" = ["tests/test_operations_and_cli.py"]
 "tests/test_planner_and_privacy.py" = ["tests/test_planner_and_privacy.py"]
 "tests/test_recovery.py" = ["tests/test_recovery.py"]
+"tests/test_storage_core.py" = ["tests/test_storage_core.py"]
 "tests/test_wizard.py" = ["tests/test_wizard.py"]
 "tests/test_repo_tools.py" = ["tests/test_repo_tools.py::RepositoryToolTests"]
 
