@@ -1,9 +1,10 @@
 language_name: Polish
 
 cli.description: "Kreator audytu i czyszczenia Androida przez ADB"
+cli.version_help: "Pokaż wersję programu i zakończ"
 cli.lang_help: "Kod języka interfejsu i raportu (np. en, pl; nadpisuje config.yml)"
 cli.audit_help: "Uruchom pełny kreator audytu (kroki 1–6)"
-cli.config_help: "Ścieżka do config.yml"
+cli.config_help: "Ścieżka do config.yml (nadpisuje konfigurację użytkownika i wartości domyślne)"
 cli.prompt_help: "Ścieżka do prompt.md"
 cli.agent_help: "Nadpisz active_agent z config.yml"
 cli.model_help: "Nadpisz model dla agentów API (np. gpt-4.1-mini, claude-sonnet-4-5)"
@@ -33,6 +34,8 @@ errors.target_device_unavailable: "[red]Docelowe urządzenie '{serial}' nie jest
 errors.missing_api_key: "Brak zmiennej środowiskowej z kluczem API: {env_var}"
 errors.api_http_error: "API LLM zwróciło błąd HTTP {status}:\n{body}"
 errors.api_network_error: "Żądanie do API LLM nie powiodło się: {error}"
+errors.config_not_found: "[red]Nie znaleziono pliku konfiguracji:[/red] {path}"
+errors.invalid_config: "[red]Nieprawidłowa konfiguracja:[/red] {error}"
 
 step1.panel: "[bold]Krok 1/6:[/bold] Podłącz telefon z włączonym Debugowaniem USB"
 step1.waiting: "Oczekiwanie na urządzenie ADB..."

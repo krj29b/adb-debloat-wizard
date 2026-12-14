@@ -433,10 +433,13 @@ type RollbackEntry = Annotated[
 ]
 
 
+RECOVERY_SCHEMA_VERSION: Literal[2] = 2
+
+
 class RollbackRecord(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    schema_version: Literal[2] = 2
+    schema_version: Literal[2] = RECOVERY_SCHEMA_VERSION
     transaction_id: str = Field(default_factory=lambda: uuid4().hex[:12], min_length=1)
     created_at: str = Field(..., min_length=1)
     device_serial: str = Field(..., min_length=1)

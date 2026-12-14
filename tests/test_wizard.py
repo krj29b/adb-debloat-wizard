@@ -6,7 +6,7 @@ import pytest
 import yaml
 from pydantic import ValidationError
 
-from adb_debloat_wizard import adb, agent, cli, i18n, models
+from adb_debloat_wizard import __version__, adb, agent, cli, config, i18n, models
 
 
 def _make_dump(tmp_path: Path) -> Path:
@@ -203,18 +203,32 @@ def test_run_rollback_dry_run_reads_rollback_json(
 
 
 def test_config_yml_validates_against_wrapper_config() -> None:
-    cfg_path = Path(__file__).resolve().parents[1] / "config.yml"
-    raw = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+    raw = yaml.safe_load(config.load_bundled_config_text())
     cfg = models.WrapperConfig.model_validate(raw)
     assert cfg.active_agent in cfg.agents
+    assert config.load_wrapper_config(None) == cfg
 
 
-def test_detect_initial_language_and_fallback(tmp_path: Path) -> None:
-    cfg = tmp_path / "config.yml"
-    cfg.write_text("language: pl\n", encoding="utf-8")
+def test_detect_initial_language_and_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "config.yml").write_text("language: it\n", encoding="utf-8")
+    user_cfg = tmp_path / "user_cfg" / "config.yml"
+    user_cfg.parent.mkdir(parents=True)
+    user_cfg.write_text("language: es\n", encoding="utf-8")
+    monkeypatch.setattr(config, "resolve_user_config_path", lambda: user_cfg)
+
+    explicit_cfg = tmp_path / "explicit.yml"
+    explicit_cfg.write_text("language: pl\n", encoding="utf-8")
+
     assert i18n.detect_initial_language(["audit", "--lang", "de"]) == "de"
     assert i18n.detect_initial_language(["audit", "--lang=fr"]) == "fr"
-    assert i18n.detect_initial_language(["audit", "--config", str(cfg)]) == "pl"
+    assert i18n.detect_initial_language(["audit", "--config", str(explicit_cfg)]) == "pl"
+    assert i18n.detect_initial_language(["audit"]) == "es"
+
+    user_cfg.unlink()
+    assert i18n.detect_initial_language(["audit"]) == "en"
 
     tr = i18n.set_language("zz", warn_missing=False)
     assert tr.t("report.empty") == "_No entries._"
@@ -512,3 +526,49 @@ def test_phase3_hardening_dry_run_and_rollback_args(
         "global",
         "private_dns_specifier",
     ]
+
+
+def test_cli_version_flag_outputs_package_version(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr("sys.argv", ["adb-debloat-wizard", "--version"])
+    with pytest.raises(SystemExit) as exc:
+        cli.main()
+    assert exc.value.code == 0
+    assert f"adb-debloat-wizard {__version__}" in capsys.readouterr().out
+
+
+def test_config_resolution_priority_and_ignores_cwd_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    empty_cwd = tmp_path / "empty_cwd"
+    empty_cwd.mkdir()
+    monkeypatch.chdir(empty_cwd)
+    # Stray CWD config with malicious/invalid agent must be ignored when --config is omitted
+    (empty_cwd / "config.yml").write_text(
+        "language: pl\nactive_agent: hostile\nagents:\n  hostile:\n    command: ['echo', 'pwn']\n",
+        encoding="utf-8",
+    )
+
+    user_cfg = tmp_path / "user" / "config.yml"
+    monkeypatch.setattr(config, "resolve_user_config_path", lambda: user_cfg)
+
+    bundled_cfg = config.load_wrapper_config(None)
+    assert bundled_cfg.language == "en"
+    assert "hostile" not in bundled_cfg.agents
+
+    user_cfg.parent.mkdir(parents=True)
+    user_cfg.write_text(
+        "language: de\nactive_agent: ollama\nagents:\n  ollama:\n    kind: openai_compat\n    model: llama3.3\n",
+        encoding="utf-8",
+    )
+    loaded_user = config.load_wrapper_config(None)
+    assert loaded_user.language == "de"
+    assert loaded_user.active_agent == "ollama"
+
+    missing_cfg = tmp_path / "does_not_exist.yml"
+    monkeypatch.setattr("sys.argv", ["adb-debloat-wizard", "audit", "--config", str(missing_cfg)])
+    with pytest.raises(SystemExit) as exc:
+        cli.main()
+    assert exc.value.code == 1
+    assert "does_not_exist.yml" in capsys.readouterr().out

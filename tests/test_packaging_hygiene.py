@@ -18,6 +18,11 @@ def _seed_clean_wheel_entries(zf: zipfile.ZipFile) -> None:
     zf.writestr("adb_debloat_wizard/prompt.md", "# prompt\n")
     for lang in inspect_archives.REQUIRED_LOCALES:
         zf.writestr(f"adb_debloat_wizard/locales/{lang}.yml", "app.title: test\n")
+    zf.writestr(
+        "adb_debloat_wizard-0.1.0.dist-info/METADATA",
+        "Metadata-Version: 2.4\nName: adb-debloat-wizard\nVersion: 0.1.0\n",
+    )
+    zf.writestr("adb_debloat_wizard-0.1.0.dist-info/licenses/LICENSE", "MIT License\n")
 
 
 def _add_tar_bytes(tf: tarfile.TarFile, name: str, data: bytes) -> None:
@@ -28,7 +33,9 @@ def _add_tar_bytes(tf: tarfile.TarFile, name: str, data: bytes) -> None:
 
 def _seed_clean_sdist_entries(tf: tarfile.TarFile, root: str = "adb_debloat_wizard-0.1.0") -> None:
     _add_tar_bytes(tf, f"{root}/pyproject.toml", b"[project]\nname = 'adb-debloat-wizard'\n")
-    _add_tar_bytes(tf, f"{root}/config.yml", b"language: en\n")
+    _add_tar_bytes(tf, f"{root}/README.md", b"# readme\n")
+    _add_tar_bytes(tf, f"{root}/LICENSE", b"MIT\n")
+    _add_tar_bytes(tf, f"{root}/src/adb_debloat_wizard/config.yml", b"language: en\n")
     _add_tar_bytes(tf, f"{root}/src/adb_debloat_wizard/prompt.md", b"# prompt\n")
     for lang in inspect_archives.REQUIRED_LOCALES:
         _add_tar_bytes(
@@ -103,6 +110,7 @@ def test_inspect_archives_rejects_contaminated_and_incomplete_archives(tmp_path:
         ("../escape.txt", b"escape"),
         ("/abs/path.txt", b"abs"),
         ("adb_debloat_wizard/config.local.yml", b"secret: 1\n"),
+        ("config.yml", b"language: en\n"),
     ]
     for idx, (member_name, payload) in enumerate(bad_cases):
         bad_whl = tmp_path / f"bad_{idx}-0.1.0-py3-none-any.whl"
@@ -168,6 +176,8 @@ def _seed_sensitive_markers(repo_copy: Path) -> None:
                 if "sqlite" in marker or marker.endswith(".db")
                 else b"synthetic-marker\n"
             )
+    # Stray root config.yml must also be excluded from builds
+    (repo_copy / "config.yml").write_text("language: pl\n", encoding="utf-8")
 
 
 def _inject_wheel_member(src_whl: Path, dest_whl: Path, member: str, data: bytes) -> None:

@@ -87,14 +87,12 @@ def detect_initial_language(argv: list[str]) -> str:
     if lang_arg:
         return lang_arg
 
+    from adb_debloat_wizard.config import read_language_from_config
+
     config_raw = _extract_cli_flag(argv, "--config")
-    config_path = Path(config_raw) if config_raw else Path("config.yml")
-    if config_path.exists():
-        try:
-            raw = yaml.safe_load(config_path.read_text(encoding="utf-8"))
-        except (OSError, yaml.YAMLError):
-            return "en"
-        if isinstance(raw, dict) and isinstance(raw.get("language"), str):
-            return raw["language"]
+    explicit_path = Path(config_raw) if config_raw else None
+    configured_lang = read_language_from_config(explicit_path)
+    if configured_lang:
+        return configured_lang
 
     return "en"

@@ -4,6 +4,19 @@ Back to [README.md](../README.md) · See also [CLI Reference](cli-reference.md) 
 
 ---
 
+## Configuration Resolution & Migration
+
+`adb-debloat-wizard` resolves `config.yml` in strict descending priority:
+
+1. **Explicit `--config PATH`**: Fails immediately with a clear error if the file does not exist.
+2. **OS per-user configuration file**:
+   - **Linux**: `$XDG_CONFIG_HOME/adb-debloat-wizard/config.yml` (fallback `~/.config/adb-debloat-wizard/config.yml`)
+   - **macOS**: `~/Library/Application Support/adb-debloat-wizard/config.yml`
+   - **Windows**: `%APPDATA%\adb-debloat-wizard\config.yml`
+3. **Bundled package defaults**: `src/adb_debloat_wizard/config.yml` loaded via `importlib.resources` (contains zero secrets or local paths).
+
+> **Security note**: An unrequested `config.yml` in the current working directory is intentionally ignored because `config.yml` can define executable CLI agent commands. If you previously customized `./config.yml` in a working directory, copy it to your per-user path above or pass `--config ./config.yml` explicitly.
+
 ## `config.yml` Overview
 
 `config.yml` defines the default `language`, `active_agent`, optional `history` preferences, and each agent's invocation settings:

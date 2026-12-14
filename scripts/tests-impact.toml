@@ -48,7 +48,14 @@
     "tests/test_history_and_diff.py",
     "tests/test_history_cli.py",
 ]
-"config.yml" = ["tests/test_wizard.py", "tests/test_llm_api.py"]
+"src/adb_debloat_wizard/config.py" = [
+    "tests/test_wizard.py",
+    "tests/test_llm_api.py",
+]
+"src/adb_debloat_wizard/config.yml" = [
+    "tests/test_wizard.py",
+    "tests/test_llm_api.py",
+]
 
 "tests/test_history_and_diff.py" = ["tests/test_history_and_diff.py"]
 "tests/test_history_cli.py" = ["tests/test_history_cli.py"]
@@ -63,5 +70,11 @@
 "scripts/repo_map.py" = ["tests/test_repo_tools.py::RepositoryToolTests"]
 "scripts/select_tests.py" = ["tests/test_repo_tools.py::RepositoryToolTests"]
 "scripts/tests-impact.toml" = ["tests/test_repo_tools.py::RepositoryToolTests"]
-"scripts/inspect_archives.py" = ["tests/test_packaging_hygiene.py"]
+"scripts/inspect_archives.py" = ["tests/test_packaging_hygiene.py", "tests/test_release.py"]
+"scripts/check_release.py" = ["tests/test_release.py"]
+"scripts/release_manifest.py" = ["tests/test_release.py"]
+"scripts/smoke_distribution.py" = ["tests/test_release.py"]
 "tests/test_packaging_hygiene.py" = ["tests/test_packaging_hygiene.py"]
+"tests/test_release.py" = ["tests/test_release.py"]
+"tests/test_storage_compat.py" = ["tests/test_storage_compat.py"]
+"tests/fixtures/" = ["tests/test_storage_compat.py"]

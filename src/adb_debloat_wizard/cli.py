@@ -16,6 +16,7 @@ import yaml
 from pydantic import ValidationError
 from rich.panel import Panel
 
+from adb_debloat_wizard import PACKAGE_NAME, __version__
 from adb_debloat_wizard.adb import (
     HARDENING_OPTIONS,
     DeviceTargetError,
@@ -31,6 +32,7 @@ from adb_debloat_wizard.agent import (
     describe_provider,
     run_agent_with_retry,
 )
+from adb_debloat_wizard.config import ConfigNotFoundError, load_wrapper_config
 from adb_debloat_wizard.diff import DiffDeviceMismatchError, diff_snapshots
 from adb_debloat_wizard.history import (
     build_audit_snapshot,
@@ -385,9 +387,7 @@ def execute_hardening(
 def _add_audit_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     p_audit = sub.add_parser("audit", help=t("cli.audit_help"))
     p_audit.add_argument("--lang", type=str, default=argparse.SUPPRESS, help=t("cli.lang_help"))
-    p_audit.add_argument(
-        "--config", type=Path, default=Path("config.yml"), help=t("cli.config_help")
-    )
+    p_audit.add_argument("--config", type=Path, default=None, help=t("cli.config_help"))
     p_audit.add_argument("--prompt", type=Path, default=None, help=t("cli.prompt_help"))
     p_audit.add_argument("--agent", type=str, default=None, help=t("cli.agent_help"))
     p_audit.add_argument("--model", type=str, default=None, help=t("cli.model_help"))
@@ -473,6 +473,12 @@ def _add_db_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> 
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=t("cli.description"))
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"{PACKAGE_NAME} {__version__}",
+        help=t("cli.version_help"),
+    )
     parser.add_argument("--lang", type=str, default=None, help=t("cli.lang_help"))
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -635,8 +641,19 @@ def _persist_audit_history(
         console.print(t("history.save_failed", error=exc))
 
 
+def _load_audit_config(config_path: Path | None) -> WrapperConfig:
+    try:
+        return load_wrapper_config(config_path)
+    except ConfigNotFoundError:
+        console.print(t("errors.config_not_found", path=config_path))
+        sys.exit(EXIT_ERROR)
+    except (OSError, yaml.YAMLError, ValidationError, ValueError) as exc:
+        console.print(t("errors.invalid_config", error=exc))
+        sys.exit(EXIT_ERROR)
+
+
 def _run_audit_command(args: argparse.Namespace) -> None:
-    cfg = WrapperConfig.model_validate(yaml.safe_load(args.config.read_text(encoding="utf-8")))
+    cfg = _load_audit_config(args.config)
     set_language(args.lang or cfg.language)
 
     save_history = _resolve_history_preference(args, cfg)

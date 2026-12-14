@@ -24,59 +24,61 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v4
+        uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
 
       - name: Install Python (from .python-version)
         run: uv python install
 
       - name: Install dependencies
-        run: uv sync --frozen
+        run: |
+          uv lock --check
+          uv sync --frozen --group dev
 
       # Full gate: ruff format/lint, pyright, radon (A/B), unref, locale parity, pytest.
       - name: Quality gate
-        run: uv run python scripts/quality_gate.py
+        run: uv run --frozen python scripts/quality_gate.py
 
       - name: CLI smoke check
         run: |
+          uv run wizard.py --version
           uv run wizard.py --help
           uv run wizard.py --lang pl --help
           uv run wizard.py audit --help
           uv run wizard.py rollback --help
 
-      - name: Clean-wheel locale smoke check
+      - name: Build and smoke-test both distributions
         shell: python
         run: |
-          import shutil, subprocess, tempfile
+          import subprocess, tempfile
           from pathlib import Path
 
           with tempfile.TemporaryDirectory() as tmp:
-              tmp_path = Path(tmp)
-              dist_dir = tmp_path / "dist"
-              venv_dir = tmp_path / "venv"
+              dist_dir = Path(tmp) / "dist"
               subprocess.run(["uv", "build", "--out-dir", str(dist_dir)], check=True)
               archives = sorted([*dist_dir.glob("*.whl"), *dist_dir.glob("*.tar.gz")])
               assert len(archives) == 2, f"Expected wheel and sdist, got: {archives}"
               subprocess.run(
-                  ["uv", "run", "python", "scripts/inspect_archives.py", *(str(p) for p in archives)],
+                  ["uv", "run", "--frozen", "python", "-m", "twine", "check", "--strict", *(str(p) for p in archives)],
                   check=True,
               )
-              wheel = next(dist_dir.glob("*.whl"))
-              subprocess.run(["uv", "venv", str(venv_dir)], check=True)
-              py = venv_dir / ("Scripts/python.exe" if (venv_dir / "Scripts/python.exe").exists() else "bin/python")
-              subprocess.run(["uv", "pip", "install", "--python", str(py), str(wheel)], check=True)
-              exe = venv_dir / ("Scripts/adb-debloat-wizard.exe" if (venv_dir / "Scripts/adb-debloat-wizard.exe").exists() else "bin/adb-debloat-wizard")
-
-              en_out = subprocess.run([str(exe), "--help"], cwd=tmp_path, check=True, capture_output=True, text=True, encoding="utf-8").stdout
-              pl_out = subprocess.run([str(exe), "--lang", "pl", "--help"], cwd=tmp_path, check=True, capture_output=True, text=True, encoding="utf-8").stdout
-              fb_out = subprocess.run([str(exe), "--lang", "zz", "--help"], cwd=tmp_path, check=True, capture_output=True, text=True, encoding="utf-8").stdout
-
-              assert "cli.audit_help" not in en_out
-              assert "Run the full audit wizard" in en_out
-              assert "cli.audit_help" not in pl_out
-              assert "Uruchom" in pl_out
-              assert "Run the full audit wizard" in fb_out
+              subprocess.run(
+                  [
+                      "uv", "run", "--frozen", "python", "scripts/check_release.py",
+                      "--dist-dir", str(dist_dir),
+                      "--allow-unreleased",
+                  ],
+                  check=True,
+              )
+              for archive in archives:
+                  subprocess.run(
+                      [
+                          "uv", "run", "--frozen", "python", "scripts/smoke_distribution.py",
+                          "--artifact", str(archive),
+                      ],
+                      check=True,
+                  )

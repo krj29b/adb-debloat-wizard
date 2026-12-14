@@ -1,0 +1,38 @@
+{
+  "schema_version": 2,
+  "transaction_id": "compatv2tx01",
+  "created_at": "2026-12-10T10:00:00Z",
+  "device_serial": "COMPAT-SER-02",
+  "entries": [
+    {
+      "entry_id": "ent-disable-1",
+      "status": "completed",
+      "action": "disable_user",
+      "package": "com.example.v2bloat",
+      "profile": "u0",
+      "previous_state": "enabled",
+      "previous_enabled_override": "default",
+      "intended_state": "disabled"
+    },
+    {
+      "entry_id": "ent-appop-1",
+      "status": "completed",
+      "action": "appops_set",
+      "package": "com.example.v2bloat",
+      "profile": "u0",
+      "op": "RUN_IN_BACKGROUND",
+      "previous_mode": "allow",
+      "intended_mode": "ignore"
+    },
+    {
+      "entry_id": "ent-setting-1",
+      "status": "completed",
+      "action": "setting_put",
+      "namespace": "global",
+      "key": "wifi_scan_always_enabled",
+      "previous_present": true,
+      "previous_value": "1",
+      "intended_value": "0"
+    }
+  ]
+}

@@ -9,11 +9,12 @@ Back to [README.md](../README.md) · See also [Configuration](configuration.md) 
 ## Global Options
 
 ```bash
-uv run wizard.py [--lang LANG] {audit,harden,rollback,devices,history,show,diff,db} ...
+uv run wizard.py [--version] [--lang LANG] {audit,harden,rollback,devices,history,show,diff,db} ...
 ```
 
 | Option | Description |
 | :--- | :--- |
+| `--version` | Show the installed `adb-debloat-wizard` version and exit. |
 | `--lang LANG` | UI and report language code (`en`, `pl`, `de`, `fr`, `it`, `es`). Overrides `language` in `config.yml`. |
 
 ---
@@ -29,7 +30,7 @@ uv run wizard.py audit [OPTIONS]
 | Option | Default | Description |
 | :--- | :--- | :--- |
 | `--lang LANG` | From `config.yml` (`en`) | Override UI and report language. |
-| `--config PATH` | `config.yml` | Path to agent, language, and history configuration file. |
+| `--config PATH` | Per-user `config.yml` or bundled defaults | Path to agent, language, and history configuration file (unrequested CWD `config.yml` files are ignored). |
 | `--prompt PATH` | Bundled `prompt.md` (or `./prompt.md` if present) | Path to base audit instructions file. |
 | `--agent NAME` | `active_agent` in `config.yml` | Override which configured agent to run. |
 | `--model NAME` | From agent config | Override the model for direct LLM API agents (e.g., `gpt-4.1-mini`, `claude-sonnet-4-5`). |

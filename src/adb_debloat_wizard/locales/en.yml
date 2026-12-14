@@ -1,9 +1,10 @@
 language_name: English
 
 cli.description: "Android ADB Audit & Debloat Wizard"
+cli.version_help: "Show program version and exit"
 cli.lang_help: "UI and report language code (e.g. en, pl; overrides config.yml)"
 cli.audit_help: "Run the full audit wizard (steps 1–6)"
-cli.config_help: "Path to config.yml"
+cli.config_help: "Path to config.yml (overrides per-user config and bundled defaults)"
 cli.prompt_help: "Path to prompt.md"
 cli.agent_help: "Override active_agent from config.yml"
 cli.model_help: "Override model for API agents (e.g. gpt-4.1-mini, claude-sonnet-4-5)"
@@ -33,6 +34,8 @@ errors.target_device_unavailable: "[red]Target device '{serial}' is not connecte
 errors.missing_api_key: "Missing API key environment variable: {env_var}"
 errors.api_http_error: "LLM API returned HTTP {status}:\n{body}"
 errors.api_network_error: "LLM API request failed: {error}"
+errors.config_not_found: "[red]Configuration file not found:[/red] {path}"
+errors.invalid_config: "[red]Invalid configuration:[/red] {error}"
 
 step1.panel: "[bold]Step 1/6:[/bold] Connect your phone with USB Debugging enabled"
 step1.waiting: "Waiting for ADB device..."

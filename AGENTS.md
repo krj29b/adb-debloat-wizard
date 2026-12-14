@@ -20,8 +20,9 @@ Interactive Android ADB privacy/bloatware audit and debloat wizard packaged unde
 - `src/adb_debloat_wizard/i18n.py` — `importlib.resources`-backed YAML locale loader and `--lang` detection.
 - `src/adb_debloat_wizard/prompt.md` — Bundled default audit instructions.
 - `src/adb_debloat_wizard/locales/*.yml` — Packaged translation catalogs (`en.yml`, `pl.yml`, `de.yml`, `fr.yml`, `it.yml`, `es.yml`). `en.yml` is the canonical fallback.
-- `config.yml` — Default `language`, `active_agent`, and CLI/API agent definitions (`pass_env` allowlists for CLI agents).
-- `scripts/quality_gate.py` — Strict local/CI gate (Ruff format/lint/C90, Pyright, Radon A/B, Unref, locale parity, repo hygiene, Pytest with branch coverage).
+- `src/adb_debloat_wizard/config.py` — Config precedence (`--config` > per-user OS config > bundled defaults), ignoring unrequested CWD `config.yml`.
+- `src/adb_debloat_wizard/config.yml` — Packaged default `language`, `active_agent`, and CLI/API agent definitions (`pass_env` allowlists for CLI agents).
+- `scripts/quality_gate.py`, `scripts/inspect_archives.py`, `scripts/check_release.py`, `scripts/release_manifest.py`, `scripts/smoke_distribution.py` — Quality gate, archive privacy scanner, release metadata checker, manifest/checksum generator, and clean-venv distribution smoke runner.
 - `scripts/repo_map.py`, `scripts/select_tests.py`, `scripts/tests-impact.toml` — Static symbol locator and change-aware targeted test planner.
 - `DEAD_ENDS.md` — Curated log of failed approaches, audited pitfalls, and platform dead ends to avoid repeating.
 

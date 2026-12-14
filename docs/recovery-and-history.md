@@ -56,8 +56,10 @@ Overrides:
 - **Existing raw files still contain serials**: `audits/`, `android_audit/`, and `rollback_*.json` contain device serials and package lists and are unaffected by history opt-out or `db prune`.
 - **Profile coverage awareness in `diff`**: A missing profile in a newer capture (such as a locked/paused Shelter work profile) is reported as one unavailable profile rather than mass package removals, and packages missing under incomplete coverage are labeled `unknown_coverage` instead of `removed`.
 
-### Maintenance, Backups & Key Recovery
+### Maintenance, Backups, Schema Compatibility & Key Recovery
 
+- **Supported schema baselines**: Application `0.1.0` uses SQLite history schema `v1` and recovery JSON schema `v2` (both versioned independently of the application version). Existing `audits/recovery/rollback_*.json` files remain preserved and compatible across upgrades (legacy v1 journals migrate safely with a one-time `.v1.bak` backup).
+- **Downgrade rule**: If an older application refuses to open a newer SQLite schema (`SchemaVersionError`), **never edit `PRAGMA user_version`**. Keep the newer database and `installation.key` untouched, and restore a verified compatible backup to a separate path using `--db`.
 - **Health check**: `uv run wizard.py db check` opens read-only and verifies `PRAGMA integrity_check`, `PRAGMA foreign_key_check`, schema version, journal mode, row counts, and whether `installation.key` is present. Newer unsupported schema versions are rejected without modifying the file.
 - **Backups**: `uv run wizard.py db backup OUTPUT_PATH` uses the SQLite online backup API, verifies integrity and foreign keys on a temporary file before finalizing, and refuses to overwrite an existing destination path.
 - **Separate key recovery**: Back up `installation.key` separately from `history.sqlite3`. If a database exists (or is restored) without its matching `installation.key`, offline browsing by UUID (`devices`, `history`, `show`, `diff`) remains available with a warning, while automatic serial matching and new live writes refuse to silently replace the key or fork device history.

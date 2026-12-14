@@ -1,9 +1,10 @@
 language_name: German
 
 cli.description: "Android ADB Audit- & Debloat-Assistent"
+cli.version_help: "Programmversion anzeigen und beenden"
 cli.lang_help: "Sprachcode für Oberfläche und Bericht (z. B. en, pl, de; überschreibt config.yml)"
 cli.audit_help: "Vollständigen Audit-Assistenten ausführen (Schritte 1–6)"
-cli.config_help: "Pfad zu config.yml"
+cli.config_help: "Pfad zu config.yml (überschreibt benutzerspezifische Konfiguration und Standardwerte)"
 cli.prompt_help: "Pfad zu prompt.md"
 cli.agent_help: "active_agent aus config.yml überschreiben"
 cli.model_help: "Modell für API-Agenten überschreiben (z. B. gpt-4.1-mini, claude-sonnet-4-5)"
@@ -33,6 +34,8 @@ errors.target_device_unavailable: "[red]Zielgerät '{serial}' ist nicht verbunde
 errors.missing_api_key: "Fehlende Umgebungsvariable für den API-Schlüssel: {env_var}"
 errors.api_http_error: "LLM-API gab HTTP {status} zurück:\n{body}"
 errors.api_network_error: "LLM-API-Anfrage fehlgeschlagen: {error}"
+errors.config_not_found: "[red]Konfigurationsdatei nicht gefunden:[/red] {path}"
+errors.invalid_config: "[red]Ungültige Konfiguration:[/red] {error}"
 
 step1.panel: "[bold]Schritt 1/6:[/bold] Smartphone mit aktiviertem USB-Debugging verbinden"
 step1.waiting: "Warte auf ADB-Gerät..."

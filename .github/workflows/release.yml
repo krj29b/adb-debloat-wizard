@@ -1,0 +1,617 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v[0-9]+.[0-9]+.[0-9]+*"
+  workflow_dispatch:
+    inputs:
+      publish_testpypi:
+        description: "Publish staging candidate to TestPyPI (never enables PyPI)"
+        type: boolean
+        required: true
+        default: false
+
+permissions: {}
+
+concurrency:
+  group: release-adb-debloat-wizard
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    name: Validate release candidate
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+      is_prerelease: ${{ steps.check.outputs.is_prerelease }}
+      tag: ${{ steps.check.outputs.tag }}
+      should_test_publish: ${{ steps.mode.outputs.should_test_publish }}
+      should_prod_publish: ${{ steps.mode.outputs.should_prod_publish }}
+      allow_unreleased: ${{ steps.mode.outputs.allow_unreleased }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Determine release mode and verify main ancestry
+        id: mode
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
+            if [[ "${GITHUB_REF}" != "refs/heads/main" ]]; then
+              echo "::error::Manual release dispatch is permitted only from refs/heads/main (got ${GITHUB_REF})."
+              exit 1
+            fi
+            echo "should_prod_publish=false" >> "${GITHUB_OUTPUT}"
+            echo "should_test_publish=${{ inputs.publish_testpypi }}" >> "${GITHUB_OUTPUT}"
+            echo "allow_unreleased=true" >> "${GITHUB_OUTPUT}"
+          elif [[ "${GITHUB_EVENT_NAME}" == "push" && "${GITHUB_REF}" == refs/tags/v* ]]; then
+            git fetch origin main --depth=1 || true
+            if ! git merge-base --is-ancestor "${GITHUB_SHA}" origin/main; then
+              echo "::error::Release tag ${GITHUB_REF_NAME} (${GITHUB_SHA}) is not on origin/main."
+              exit 1
+            fi
+            echo "should_prod_publish=true" >> "${GITHUB_OUTPUT}"
+            echo "should_test_publish=true" >> "${GITHUB_OUTPUT}"
+            echo "allow_unreleased=false" >> "${GITHUB_OUTPUT}"
+          else
+            echo "::error::Unsupported release trigger: ${GITHUB_EVENT_NAME} (${GITHUB_REF})."
+            exit 1
+          fi
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
+
+      - name: Install Python (from .python-version)
+        run: uv python install
+
+      - name: Verify lockfile and install dev dependencies
+        run: |
+          uv lock --check
+          uv sync --frozen --group dev
+
+      - name: Validate release metadata, tag, and changelog
+        id: check
+        shell: bash
+        run: |
+          set -euo pipefail
+          args=(--expected-commit "${GITHUB_SHA}" --github-output "${GITHUB_OUTPUT}")
+          if [[ "${GITHUB_EVENT_NAME}" == "push" ]]; then
+            args+=(--tag "${GITHUB_REF_NAME}")
+          else
+            args+=(--allow-unreleased)
+          fi
+          uv run --frozen python scripts/check_release.py "${args[@]}"
+
+  quality:
+    name: Quality gate (${{ matrix.os }})
+    needs: validate
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
+
+      - name: Install Python (from .python-version)
+        run: uv python install
+
+      - name: Verify lockfile and install dev dependencies
+        run: |
+          uv lock --check
+          uv sync --frozen --group dev
+
+      - name: Run quality gate
+        run: uv run --frozen python scripts/quality_gate.py
+
+  storage-compat:
+    name: Storage compatibility (${{ matrix.os }})
+    needs: validate
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
+
+      - name: Install Python (from .python-version)
+        run: uv python install
+
+      - name: Install dev dependencies
+        run: uv sync --frozen --group dev
+
+      - name: Run storage and recovery compatibility suite
+        shell: python
+        run: |
+          import json, os, subprocess, tempfile
+          from pathlib import Path
+
+          with tempfile.TemporaryDirectory() as tmp:
+              tmp_path = Path(tmp)
+              env = dict(os.environ)
+              env["ADB_DEBLOAT_WIZARD_DATA_DIR"] = str(tmp_path / "data")
+              env["ADB_DEBLOAT_WIZARD_KEY_PATH"] = str(tmp_path / "keys" / "installation.key")
+              tests = [
+                  "tests/test_storage_compat.py",
+                  "tests/test_storage_core.py",
+                  "tests/test_history_cli.py",
+                  "tests/test_recovery.py",
+              ]
+              subprocess.run(["uv", "run", "--frozen", "pytest", *tests], env=env, check=True)
+
+              from adb_debloat_wizard import RECOVERY_SCHEMA_VERSION, __version__
+              from adb_debloat_wizard.storage import CURRENT_SCHEMA_VERSION
+
+              summary = {
+                  "os": "${{ matrix.os }}",
+                  "app_version": __version__,
+                  "sqlite_schema_version": CURRENT_SCHEMA_VERSION,
+                  "recovery_schema_version": RECOVERY_SCHEMA_VERSION,
+                  "suites": tests,
+                  "status": "passed",
+              }
+              out_dir = Path("compat-evidence")
+              out_dir.mkdir(exist_ok=True)
+              (out_dir / "summary-${{ matrix.os }}.json").write_text(
+                  json.dumps(summary, indent=2) + "\n", encoding="utf-8"
+              )
+
+      - name: Upload sanitized compatibility summary
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: storage-compat-summary-${{ matrix.os }}
+          path: compat-evidence/summary-${{ matrix.os }}.json
+          if-no-files-found: error
+          retention-days: 90
+
+  archive-negative:
+    name: Archive privacy & release negative tests
+    needs: validate
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
+
+      - name: Install Python (from .python-version)
+        run: uv python install
+
+      - name: Install dev dependencies
+        run: uv sync --frozen --group dev
+
+      - name: Run archive hygiene and release negative tests
+        run: uv run --frozen pytest tests/test_packaging_hygiene.py tests/test_release.py
+
+  build:
+    name: Build candidate distributions once
+    needs: [validate, quality, storage-compat, archive-negative]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      dist_artifact_id: ${{ steps.upload_dist.outputs.artifact-id }}
+      meta_artifact_id: ${{ steps.upload_meta.outputs.artifact-id }}
+      manifest_sha256: ${{ steps.manifest.outputs.manifest_sha256 }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
+
+      - name: Install Python (from .python-version)
+        run: uv python install
+
+      - name: Install dev dependencies
+        run: uv sync --frozen --group dev
+
+      - name: Build distributions and inspect payloads
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf dist release-meta
+          mkdir -p dist release-meta
+          uv build --out-dir dist
+          rm -f dist/.gitignore
+          uv run --frozen python -m twine check --strict dist/*
+          args=(--dist-dir dist --extract-notes release-meta/release-notes.md)
+          if [[ "${GITHUB_EVENT_NAME}" == "push" ]]; then
+            args+=(--tag "${GITHUB_REF_NAME}")
+          else
+            args+=(--allow-unreleased)
+          fi
+          uv run --frozen python scripts/check_release.py "${args[@]}"
+
+      - name: Generate and verify candidate manifest
+        id: manifest
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag_arg=()
+          if [[ "${GITHUB_EVENT_NAME}" == "push" ]]; then
+            tag_arg=(--tag "${GITHUB_REF_NAME}")
+          fi
+          uv run --frozen python scripts/release_manifest.py generate \
+            --dist-dir dist \
+            --output release-meta/manifest.json \
+            --checksums-output release-meta/SHA256SUMS \
+            --manifest-digest-output release-meta/manifest.sha256 \
+            --source-sha "${GITHUB_SHA}" \
+            --workflow-run-id "${GITHUB_RUN_ID}" \
+            "${tag_arg[@]}"
+          digest="$(tr -d '\r\n' < release-meta/manifest.sha256)"
+          uv run --frozen python scripts/release_manifest.py verify \
+            --manifest release-meta/manifest.json \
+            --dist-dir dist \
+            --checksums release-meta/SHA256SUMS \
+            --expected-manifest-sha256 "${digest}"
+          echo "manifest_sha256=${digest}" >> "${GITHUB_OUTPUT}"
+
+      - name: Upload distribution artifacts
+        id: upload_dist
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: dist-artifacts
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Upload release metadata
+        id: upload_meta
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-metadata
+          path: release-meta/*
+          if-no-files-found: error
+          retention-days: 90
+
+  smoke:
+    name: Smoke test (${{ matrix.os }} / Python ${{ matrix.python-version }})
+    needs: [validate, build]
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python-version: ["3.12", "3.13"]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
+
+      - name: Install matrix Python
+        run: uv python install ${{ matrix.python-version }}
+
+      - name: Install dev dependencies
+        run: uv sync --frozen --group dev
+
+      - name: Download distribution artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: dist-artifacts
+          path: dist
+
+      - name: Download release metadata
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-metadata
+          path: release-meta
+
+      - name: Verify candidate manifest and smoke-test both archives
+        shell: python
+        run: |
+          import subprocess
+          from pathlib import Path
+
+          expected_digest = "${{ needs.build.outputs.manifest_sha256 }}"
+          expected_version = "${{ needs.validate.outputs.version }}"
+          subprocess.run(
+              [
+                  "uv", "run", "--frozen", "python", "scripts/release_manifest.py", "verify",
+                  "--manifest", "release-meta/manifest.json",
+                  "--dist-dir", "dist",
+                  "--checksums", "release-meta/SHA256SUMS",
+                  "--expected-manifest-sha256", expected_digest,
+              ],
+              check=True,
+          )
+          archives = sorted([*Path("dist").glob("*.whl"), *Path("dist").glob("*.tar.gz")])
+          assert len(archives) == 2, f"Expected 2 archives, got {archives}"
+          for archive in archives:
+              subprocess.run(
+                  [
+                      "uv", "run", "--frozen", "python", "scripts/smoke_distribution.py",
+                      "--artifact", str(archive),
+                      "--expected-version", expected_version,
+                      "--python", "${{ matrix.python-version }}",
+                  ],
+                  check=True,
+              )
+
+  test-publish:
+    name: Publish candidate to TestPyPI
+    needs: [validate, build, smoke]
+    if: needs.validate.outputs.should_test_publish == 'true'
+    runs-on: ubuntu-latest
+    environment:
+      name: testpypi
+      url: https://test.pypi.org/p/adb-debloat-wizard
+    permissions:
+      id-token: write
+
+    steps:
+      - name: Download distribution artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: dist-artifacts
+          path: dist
+
+      - name: Download release metadata
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-metadata
+          path: release-meta
+
+      - name: Verify manifest digest and distribution checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          printf '%s  %s\n' "${{ needs.build.outputs.manifest_sha256 }}" "release-meta/manifest.json" | sha256sum -c -
+          mapfile -t dist_files < <(find dist -maxdepth 1 -type f | sort)
+          if [[ "${#dist_files[@]}" -ne 2 ]]; then
+            echo "::error::Expected strictly 2 files in dist/, found ${#dist_files[@]}"
+            exit 1
+          fi
+          (cd dist && sha256sum -c ../release-meta/SHA256SUMS)
+
+      - name: Upload to TestPyPI via Trusted Publishing
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          repository-url: https://test.pypi.org/legacy/
+          packages-dir: dist
+          skip-existing: false
+
+  test-install:
+    name: Verify TestPyPI candidate install
+    needs: [validate, build, test-publish]
+    if: needs.validate.outputs.should_test_publish == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
+
+      - name: Install Python (from .python-version)
+        run: uv python install
+
+      - name: Install dev dependencies
+        run: uv sync --frozen --group dev
+
+      - name: Download release metadata
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-metadata
+          path: release-meta
+
+      - name: Verify manifest digest, TestPyPI metadata, and downloaded candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          printf '%s  %s\n' "${{ needs.build.outputs.manifest_sha256 }}" "release-meta/manifest.json" | sha256sum -c -
+          uv run --frozen python scripts/release_manifest.py verify-index \
+            --manifest release-meta/manifest.json \
+            --index-url https://test.pypi.org \
+            --download-dir testpypi-dl
+          for archive in testpypi-dl/*.whl testpypi-dl/*.tar.gz; do
+            uv run --frozen python scripts/smoke_distribution.py \
+              --artifact "${archive}" \
+              --expected-version "${{ needs.validate.outputs.version }}"
+          done
+
+  publish:
+    name: Publish candidate to PyPI
+    needs: [validate, build, test-install]
+    if: >-
+      github.event_name == 'push' &&
+      startsWith(github.ref, 'refs/tags/v') &&
+      needs.validate.outputs.should_prod_publish == 'true'
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/adb-debloat-wizard
+    permissions:
+      id-token: write
+
+    steps:
+      - name: Download distribution artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: dist-artifacts
+          path: dist
+
+      - name: Download release metadata
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-metadata
+          path: release-meta
+
+      - name: Verify manifest digest and distribution checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          printf '%s  %s\n' "${{ needs.build.outputs.manifest_sha256 }}" "release-meta/manifest.json" | sha256sum -c -
+          mapfile -t dist_files < <(find dist -maxdepth 1 -type f | sort)
+          if [[ "${#dist_files[@]}" -ne 2 ]]; then
+            echo "::error::Expected strictly 2 files in dist/, found ${#dist_files[@]}"
+            exit 1
+          fi
+          (cd dist && sha256sum -c ../release-meta/SHA256SUMS)
+
+      - name: Upload to PyPI via Trusted Publishing
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          packages-dir: dist
+          skip-existing: false
+
+  verify-public:
+    name: Verify public PyPI installation
+    needs: [validate, build, publish]
+    if: >-
+      github.event_name == 'push' &&
+      startsWith(github.ref, 'refs/tags/v') &&
+      needs.validate.outputs.should_prod_publish == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
+
+      - name: Install Python (from .python-version)
+        run: uv python install
+
+      - name: Install dev dependencies
+        run: uv sync --frozen --group dev
+
+      - name: Download release metadata
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-metadata
+          path: release-meta
+
+      - name: Verify PyPI digests and fresh public installation
+        shell: bash
+        run: |
+          set -euo pipefail
+          printf '%s  %s\n' "${{ needs.build.outputs.manifest_sha256 }}" "release-meta/manifest.json" | sha256sum -c -
+          uv run --frozen python scripts/release_manifest.py verify-index \
+            --manifest release-meta/manifest.json \
+            --index-url https://pypi.org
+          tmp_dir="$(mktemp -d)"
+          trap 'rm -rf "${tmp_dir}"' EXIT
+          uv venv "${tmp_dir}/venv"
+          for attempt in $(seq 1 12); do
+            if uv pip install --python "${tmp_dir}/venv/bin/python" --refresh "adb-debloat-wizard==${{ needs.validate.outputs.version }}"; then
+              break
+            fi
+            if [[ "${attempt}" -eq 12 ]]; then
+              echo "::error::Failed to install published version from PyPI"
+              exit 1
+            fi
+            sleep 10
+          done
+          export HOME="${tmp_dir}/home"
+          export XDG_CONFIG_HOME="${tmp_dir}/xdg-config"
+          export XDG_DATA_HOME="${tmp_dir}/xdg-data"
+          mkdir -p "${HOME}" "${XDG_CONFIG_HOME}" "${XDG_DATA_HOME}"
+          (
+            cd "${tmp_dir}"
+            ver_out="$("${tmp_dir}/venv/bin/adb-debloat-wizard" --version)"
+            [[ "${ver_out}" == "adb-debloat-wizard ${{ needs.validate.outputs.version }}" ]]
+            "${tmp_dir}/venv/bin/adb-debloat-wizard" --lang pl --help | grep -q "Uruchom"
+            "${tmp_dir}/venv/bin/adb-debloat-wizard" devices
+          )
+
+  github-release:
+    name: Create GitHub Release
+    needs: [validate, build, verify-public]
+    if: >-
+      github.event_name == 'push' &&
+      startsWith(github.ref, 'refs/tags/v') &&
+      needs.validate.outputs.should_prod_publish == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download distribution artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: dist-artifacts
+          path: dist
+
+      - name: Download release metadata
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-metadata
+          path: release-meta
+
+      - name: Verify manifest digest and release assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          printf '%s  %s\n' "${{ needs.build.outputs.manifest_sha256 }}" "release-meta/manifest.json" | sha256sum -c -
+          (cd dist && sha256sum -c ../release-meta/SHA256SUMS)
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          flags=(--verify-tag --title "${{ needs.validate.outputs.tag }}" --notes-file release-meta/release-notes.md)
+          if [[ "${{ needs.validate.outputs.is_prerelease }}" == "true" ]]; then
+            flags+=(--prerelease)
+          fi
+          gh release create "${{ needs.validate.outputs.tag }}" "${flags[@]}" \
+            dist/*.whl \
+            dist/*.tar.gz \
+            release-meta/SHA256SUMS \
+            release-meta/manifest.json

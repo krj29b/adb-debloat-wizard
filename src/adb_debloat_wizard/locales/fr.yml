@@ -1,9 +1,10 @@
 language_name: French
 
 cli.description: "Assistant d'audit et de nettoyage Android via ADB"
+cli.version_help: "Afficher la version du programme et quitter"
 cli.lang_help: "Code de langue pour l'interface et le rapport (ex. en, pl, de, fr ; remplace config.yml)"
 cli.audit_help: "Lancer l'assistant d'audit complet (étapes 1–6)"
-cli.config_help: "Chemin vers config.yml"
+cli.config_help: "Chemin vers config.yml (remplace la configuration utilisateur et les valeurs par défaut)"
 cli.prompt_help: "Chemin vers prompt.md"
 cli.agent_help: "Remplacer active_agent défini dans config.yml"
 cli.model_help: "Remplacer le modèle pour les agents API (ex. gpt-4.1-mini, claude-sonnet-4-5)"
@@ -33,6 +34,8 @@ errors.target_device_unavailable: "[red]L'appareil cible '{serial}' n'est pas co
 errors.missing_api_key: "Variable d'environnement de clé API manquante : {env_var}"
 errors.api_http_error: "L'API LLM a renvoyé HTTP {status} :\n{body}"
 errors.api_network_error: "Échec de la requête vers l'API LLM : {error}"
+errors.config_not_found: "[red]Fichier de configuration introuvable :[/red] {path}"
+errors.invalid_config: "[red]Configuration invalide :[/red] {error}"
 
 step1.panel: "[bold]Étape 1/6 :[/bold] Connectez votre téléphone avec le débogage USB activé"
 step1.waiting: "En attente d'un appareil ADB..."

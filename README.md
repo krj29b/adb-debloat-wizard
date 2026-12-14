@@ -21,6 +21,17 @@ Interactive Android ADB privacy and bloatware audit wizard with multi-profile (M
 - **Android device setup** (for live runs): Enable **USB Debugging**, connect via USB (**File Transfer** mode), and accept the RSA debugging prompt on the phone.
 - **One AI backend** (for `audit`): Either an authenticated CLI agent (`codex`, `claude`, `agy`, `opencode`, `custom_local`), an API key (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`), or a local OpenAI-compatible endpoint (`ollama`).
 
+### Installation & Version Check
+
+Once published to PyPI, you can run or install the self-contained package directly (or run from a clone with `uv run wizard.py`):
+
+```bash
+# Check installed version (from distribution metadata)
+adb-debloat-wizard --version
+# Or from a repository clone:
+uv run wizard.py --version
+```
+
 ---
 
 ## Primary Use Cases
@@ -117,10 +128,14 @@ uv run wizard.py audit --exclude-category device_admins --redact private_dns_spe
 
 | Guide | Contents |
 | :--- | :--- |
-| [CLI Reference & Audit Workflow](docs/cli-reference.md) | Complete options for `audit`, `harden`, `rollback` (exit codes), `devices`, `history`, `show`, `diff`, `db`, and the 6-step workflow |
-| [Configuration, Prompts & Localization](docs/configuration.md) | `config.yml` fields for CLI & API agents, `history:` defaults, custom `prompt.md`, and adding/selecting locales |
-| [Recovery Guarantees & Local History](docs/recovery-and-history.md) | Rollback drift/conflict rules, override fidelity, checkpoints, per-OS SQLite/key paths, privacy boundaries, backups & key recovery |
+| [CLI Reference & Audit Workflow](docs/cli-reference.md) | Complete options (`--version`, `audit`, `harden`, `rollback`, `devices`, `history`, `show`, `diff`, `db`) and the 6-step workflow |
+| [Configuration, Prompts & Localization](docs/configuration.md) | Config precedence (`--config` → per-user → bundled defaults), `config.yml` fields, custom `prompt.md`, and locales |
+| [Recovery Guarantees & Local History](docs/recovery-and-history.md) | Rollback drift/conflict rules, override fidelity, checkpoints, schema compatibility, per-OS SQLite/key paths, backups & key recovery |
+| [Privacy Notice](PRIVACY.md) | Data sent to AI providers, minimization flags, and local storage boundaries |
+| [Security Policy](SECURITY.md) | Vulnerability reporting, security model, and leaked-secret response |
+| [Changelog](CHANGELOG.md) & [License](LICENSE) | Release history, schema baselines, and MIT license |
 | [Architecture](docs/architecture.md) | Internal package structure, data flow, recovery state machine, and CI quality gate |
+| [Releasing](RELEASING.md) | Maintainer release runbook, Trusted Publisher setup, and incident recovery |
 | [AGENTS.md](AGENTS.md) & [DEAD_ENDS.md](DEAD_ENDS.md) | Contributor invariants, verified pitfalls, and platform constraints |
 
 ---

@@ -1,9 +1,10 @@
 language_name: Spanish
 
 cli.description: "Asistente de auditoría y limpieza de Android por ADB"
+cli.version_help: "Mostrar la versión del programa y salir"
 cli.lang_help: "Código de idioma para la interfaz y el informe (ej. en, pl, de, fr, it, es; sobrescribe config.yml)"
 cli.audit_help: "Ejecutar el asistente completo de auditoría (pasos 1–6)"
-cli.config_help: "Ruta a config.yml"
+cli.config_help: "Ruta a config.yml (sobrescribe la configuración de usuario y los valores predeterminados)"
 cli.prompt_help: "Ruta a prompt.md"
 cli.agent_help: "Sobrescribir active_agent de config.yml"
 cli.model_help: "Sobrescribir modelo para agentes API (ej. gpt-4.1-mini, claude-sonnet-4-5)"
@@ -33,6 +34,8 @@ errors.target_device_unavailable: "[red]El dispositivo objetivo '{serial}' no es
 errors.missing_api_key: "Falta la variable de entorno con la clave API: {env_var}"
 errors.api_http_error: "La API del LLM devolvió HTTP {status}:\n{body}"
 errors.api_network_error: "Falló la solicitud a la API del LLM: {error}"
+errors.config_not_found: "[red]No se encontró el archivo de configuración:[/red] {path}"
+errors.invalid_config: "[red]Configuración no válida:[/red] {error}"
 
 step1.panel: "[bold]Paso 1/6:[/bold] Conecta tu teléfono con la Depuración USB activada"
 step1.waiting: "Esperando dispositivo ADB..."

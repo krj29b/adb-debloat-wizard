@@ -1,9 +1,10 @@
 language_name: Italian
 
 cli.description: "Procedura guidata di audit e debloat Android tramite ADB"
+cli.version_help: "Mostra la versione del programma ed esci"
 cli.lang_help: "Codice lingua per interfaccia e report (es. en, pl, de, fr, it; sovrascrive config.yml)"
 cli.audit_help: "Avvia la procedura guidata di audit completa (passaggi 1–6)"
-cli.config_help: "Percorso di config.yml"
+cli.config_help: "Percorso di config.yml (sovrascrive la configurazione utente e i valori predefiniti)"
 cli.prompt_help: "Percorso di prompt.md"
 cli.agent_help: "Sovrascrive active_agent da config.yml"
 cli.model_help: "Sovrascrive il modello per gli agenti API (es. gpt-4.1-mini, claude-sonnet-4-5)"
@@ -33,6 +34,8 @@ errors.target_device_unavailable: "[red]Il dispositivo di destinazione '{serial}
 errors.missing_api_key: "Variabile d'ambiente della chiave API mancante: {env_var}"
 errors.api_http_error: "L'API LLM ha restituito HTTP {status}:\n{body}"
 errors.api_network_error: "Richiesta all'API LLM non riuscita: {error}"
+errors.config_not_found: "[red]File di configurazione non trovato:[/red] {path}"
+errors.invalid_config: "[red]Configurazione non valida:[/red] {error}"
 
 step1.panel: "[bold]Passaggio 1/6:[/bold] Collega il telefono con il Debug USB attivo"
 step1.waiting: "In attesa del dispositivo ADB..."
