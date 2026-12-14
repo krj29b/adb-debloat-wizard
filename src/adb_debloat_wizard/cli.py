@@ -645,10 +645,10 @@ def _load_audit_config(config_path: Path | None) -> WrapperConfig:
     try:
         return load_wrapper_config(config_path)
     except ConfigNotFoundError:
-        console.print(t("errors.config_not_found", path=config_path))
+        console.print(t("errors.config_not_found", path=config_path), soft_wrap=True)
         sys.exit(EXIT_ERROR)
     except (OSError, yaml.YAMLError, ValidationError, ValueError) as exc:
-        console.print(t("errors.invalid_config", error=exc))
+        console.print(t("errors.invalid_config", error=exc), soft_wrap=True)
         sys.exit(EXIT_ERROR)
 
 
