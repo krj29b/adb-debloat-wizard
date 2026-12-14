@@ -24,7 +24,10 @@
 
 ## Documentation routing
 
+- [User README](../../README.md)
+- [CLI reference and 6-step workflow](../cli-reference.md)
+- [Configuration, prompts, and localization](../configuration.md)
+- [Recovery guarantees and local SQLite history](../recovery-and-history.md)
 - [System architecture and data flow](../architecture.md)
-- [Project overview and usage](../../README.md)
 - [Test selection and fallback](test-impact-map.md)
 - [Failed approaches](../../DEAD_ENDS.md)

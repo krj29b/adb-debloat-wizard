@@ -1,0 +1,157 @@
+# CLI Reference & Audit Workflow
+
+You can run commands directly from a repository clone with `uv run wizard.py ...` or via the installed console script `adb-debloat-wizard ...`.
+
+Back to [README.md](../README.md) · See also [Configuration](configuration.md) · [Recovery & History](recovery-and-history.md) · [Architecture](architecture.md)
+
+---
+
+## Global Options
+
+```bash
+uv run wizard.py [--lang LANG] {audit,harden,rollback,devices,history,show,diff,db} ...
+```
+
+| Option | Description |
+| :--- | :--- |
+| `--lang LANG` | UI and report language code (`en`, `pl`, `de`, `fr`, `it`, `es`). Overrides `language` in `config.yml`. |
+
+---
+
+## `audit`
+
+Run the 6-step read-only ADB dump, AI analysis, Pydantic validation, and interactive debloat/restriction workflow.
+
+```bash
+uv run wizard.py audit [OPTIONS]
+```
+
+| Option | Default | Description |
+| :--- | :--- | :--- |
+| `--lang LANG` | From `config.yml` (`en`) | Override UI and report language. |
+| `--config PATH` | `config.yml` | Path to agent, language, and history configuration file. |
+| `--prompt PATH` | Bundled `prompt.md` (or `./prompt.md` if present) | Path to base audit instructions file. |
+| `--agent NAME` | `active_agent` in `config.yml` | Override which configured agent to run. |
+| `--model NAME` | From agent config | Override the model for direct LLM API agents (e.g., `gpt-4.1-mini`, `claude-sonnet-4-5`). |
+| `--skip-dump DIR` | `None` | Skip ADB dump and read existing dump files from `DIR` (defaults to read-only dry-run). |
+| `--allow-writes` | `False` | Allow device writes with `--skip-dump` after verifying `dump_meta.json` serial, age window, and live package fingerprints. |
+| `--exclude-category CAT` | `None` | Exclude an audit category (`users`, `packages`, `services`, `device_admins`, `special_access`, `privacy_settings`) before sending to AI (repeatable). |
+| `--redact FIELD` | `None` | Redact a setting or special-access field before sending to AI and across retry prompts (repeatable). |
+| `--retries N` | `1` | Number of retry attempts if Pydantic/dump validation fails. |
+| `--dry-run` | `False` | Skip device modifications (still sends the previewed audit bundle to the selected AI agent unless cancelled). |
+| `--history` / `--no-history` | Opt-out (`False`) | Save (or skip saving) the validated pre-change snapshot to local SQLite history. `--dry-run` skips saving unless `--history` is passed; `--skip-dump` is not auto-saved. |
+| `--db PATH` | Per-user default | Override the SQLite history database path. |
+
+---
+
+## `harden`
+
+Apply reversible system-wide privacy and telemetry settings (`settings put`) with pre-write recovery snapshots.
+
+```bash
+uv run wizard.py harden [OPTIONS]
+```
+
+| Option | Default | Description |
+| :--- | :--- | :--- |
+| `--lang LANG` | From `config.yml` (`en`) | Override UI language. |
+| `--dry-run` | `False` | Print `adb shell settings put` commands without executing them. |
+
+Included options (all unchecked by default):
+- Disable background Wi-Fi location scanning (`global.wifi_scan_always_enabled=0`)
+- Disable background BLE location scanning (`global.ble_scan_always_enabled=0`)
+- Hide sensitive notifications on lock screen (`secure.lock_screen_allow_private_notifications=0`)
+- Disable automatic app crash reporting (`global.send_action_app_error=0`)
+- Enable Private DNS via Quad9 DoT (`dns.quad9.net`)
+
+---
+
+## `rollback`
+
+Restore disabled/uninstalled packages, AppOps/standby restrictions, or system settings from a recovery journal. Rollback never depends on SQLite history; see [Recovery & History](recovery-and-history.md) for guarantees and edge cases.
+
+```bash
+uv run wizard.py rollback [OPTIONS] [FILE]
+```
+
+| Argument / Option | Default | Description |
+| :--- | :--- | :--- |
+| `FILE` | Latest file in `audits/recovery/` | Optional path to a specific `rollback_*.json` file. |
+| `--lang LANG` | From `config.yml` (`en`) | Override UI language. |
+| `--dry-run` | `False` | Preview candidate restore commands offline without connecting or mutating the journal. |
+
+### Rollback Exit Codes
+
+| Code | Meaning |
+| :--- | :--- |
+| `0` | All entries restored (including verified idempotent no-ops), `--dry-run`, or user-cancelled. |
+| `1` | Missing/invalid rollback file, missing `adb`, or target device serial unavailable/mismatched. |
+| `2` | Rollback finished incomplete (one or more entries `failed`, `conflict`, or `uncertain`). |
+
+---
+
+## Offline History & Maintenance Commands
+
+All history inspection, comparison, and maintenance commands run offline without `adb`, AI provider credentials, or `config.yml`. Empty read queries never create a database or identity key.
+
+### `devices` & `history` & `show`
+
+```bash
+# List recorded devices (identified by random UUID, never raw ADB serial)
+uv run wizard.py devices [--lang LANG] [--db PATH]
+
+# List recent audit snapshots (optionally filtered by device UUID or unambiguous prefix)
+uv run wizard.py history [--lang LANG] [--db PATH] [--device DEVICE_ID] [--limit 20]
+
+# Inspect one recorded snapshot (profiles, coverage, packages, findings)
+uv run wizard.py show [--lang LANG] [--db PATH] AUDIT_ID
+```
+
+### `diff`
+
+Compare two recorded snapshots belonging to the same device (by `--device ... --last` or two explicit audit UUIDs/prefixes):
+
+```bash
+uv run wizard.py diff [--lang LANG] [--db PATH] --device DEVICE_ID --last
+uv run wizard.py diff [--lang LANG] [--db PATH] AUDIT_ID_1 AUDIT_ID_2
+```
+
+### `db check` / `db backup` / `db prune`
+
+```bash
+# Run integrity, schema-version, and foreign-key checks
+uv run wizard.py db check [--lang LANG] [--db PATH]
+
+# Create a verified online SQLite backup (refuses to overwrite an existing file)
+uv run wizard.py db backup [--lang LANG] [--db PATH] OUTPUT_PATH
+
+# Preview and manually delete old audits or one device's history
+uv run wizard.py db prune [--lang LANG] [--db PATH] [--device DEVICE_ID] [--before YYYY-MM-DD] [--delete-device] [--dry-run]
+```
+
+| Option (`db prune`) | Description |
+| :--- | :--- |
+| `--device DEVICE_ID` | Restrict pruning to one device UUID or unambiguous prefix. |
+| `--before VALUE` | Delete audits captured strictly before `YYYY-MM-DD` or a timezone-aware ISO-8601 timestamp. |
+| `--delete-device` | Delete the specified `--device` and all of its history rows (cannot be combined with `--before`). |
+| `--dry-run` | Preview affected device, audit, profile, package, and finding counts without deleting anything. |
+
+---
+
+## How the 6-Step Audit Workflow Works
+
+1. **Step 1 — Connect Device**: Waits for an authorized ADB device. If multiple devices are connected, prompts you to pick one.
+2. **Step 2 — Read-Only ADB Dump**: Creates `audits/audit_<YYYYMMDD_HHMMSS>/` and dumps:
+   - `users_ids.txt` (via `pm list users`)
+   - `packages_u<id>_enabled.txt`, `packages_u<id>_3rdparty.txt`, `packages_u<id>_disabled.txt`, `packages_u<id>_all_uninstalled.txt` for each profile
+   - `running_services.txt` (via `dumpsys activity services`)
+   - `device_admins.txt` (active Device/Profile Owners & Admins via `dumpsys device_policy`)
+   - `special_access.txt` (Accessibility services, Notification Listeners, and `SYSTEM_ALERT_WINDOW` / `GET_USAGE_STATS` / `REQUEST_INSTALL_PACKAGES` grants per profile)
+   - `privacy_settings.txt` (Private DNS, background Wi-Fi/BLE scanning, lockscreen notifications, and crash reporting posture)
+   - `dump_meta.json` (device serial, timestamp, and per-profile package SHA-256 fingerprints)
+
+   Once this step finishes, you can safely disconnect your phone during AI analysis.
+3. **Step 3 — AI Analysis**: Previews the target provider, categories, file count, and byte size and requires explicit confirmation before sending. Combines `prompt.md`, allowed dump files (with any `--redact` fields replaced by `[REDACTED]`), the `AuditReport` JSON Schema, and the output-language instruction. Runs CLI agents inside an isolated temporary directory with a filtered environment (`BASE_SAFE_ENV_VARS` + `pass_env`). Note: `--dry-run` skips device writes but still sends the confirmed audit bundle to the selected AI provider.
+4. **Step 4 — Pydantic Validation & Artifacts**: Parses the JSON output (unwrapping `stdout_envelope_key` if configured), rejects duplicate/conflicting `(profile, package)` entries, and validates every `(profile, package)` against the dump. Saves `audit_result.json` and `audit_result.md` inside the audit directory. If `--history` (or `history.enabled: true`) is active on a live audit, saves the pre-change snapshot to local SQLite history.
+5. **Step 5 — Interactive Review**: Displays three tables (`safe_to_disable`, `move_to_shelter`, `manual_review`), flags packages excluded by deterministic eligibility checks, and opens an all-unchecked selector for eligible `safe_to_disable` items (plus an optional selector for soft AppOps/standby restrictions).
+6. **Step 6 — Durable Execution, Soft Restrictions & Recovery**: Binds strictly to the verified `device_serial`, requires explicit confirmation (`default=False`), checks live per-profile state right before each write, and atomically records each operation (`pending` → live verification → `completed`/`failed`/`uncertain`) to `audits/recovery/rollback_<timestamp>_<tx_id>.json` before running `pm disable-user`, reversible system-package `pm uninstall -k --user`, `appops set`, or `am set-standby-bucket`.

@@ -77,6 +77,29 @@ flowchart TD
 | `src/adb_debloat_wizard/adb.py` | Deferred `find_adb()`, timeout-bounded `run_adb_result()`/`run_adb()`, strict `require_adb_device()`, tri-state `ReadState[T]` readers, read-only `dump_android_state()`, `HARDENING_OPTIONS`, and explicit rollback command dispatch. |
 | `scripts/quality_gate.py` | Local/CI quality runner executing static checks concurrently before the offline `pytest` suite. |
 
+```text
+src/adb_debloat_wizard/
+├── __init__.py     # Package metadata
+├── adb.py          # Bounded-timeout ADB runner, strict state readers & read-only dump
+├── agent.py        # Filtered CLI runner, provider preview, redaction & retry loop
+├── cli.py          # Command routing, prompt orchestration & CLI exit-code handling
+├── diff.py         # Pure snapshot comparison (profiles, coverage, states, versions, findings)
+├── history.py      # Immutable audit snapshot models & dump-to-snapshot conversion
+├── i18n.py         # importlib.resources YAML locale loader & --lang detection
+├── llm_api.py      # Direct HTTP LLM API clients (OpenAI-compat, Anthropic, Gemini)
+├── locales/        # Packaged translation catalogs (en, pl, de, fr, it, es)
+├── models.py       # Pydantic v2 models, discriminated-union rollback & dump verification
+├── operations.py   # Prompt-free device operation workflows backed by RecoveryJournal
+├── planner.py      # Deterministic eligibility checks, conflicts & imported dump guards
+├── presentation.py # Rich terminal tables, previews, workflow output & Markdown rendering
+├── prompt.md       # Bundled default audit prompt
+├── recovery.py     # Atomic pre-write recovery journal, migration & reconciliation
+└── storage/        # Local SQLite history engine (database, migrations, identity, history)
+wizard.py           # Standalone PEP 723 launcher (delegates to adb_debloat_wizard.cli)
+```
+
+For user-facing CLI flags, agent configuration, and recovery/history guides, see [cli-reference.md](cli-reference.md), [configuration.md](configuration.md), and [recovery-and-history.md](recovery-and-history.md).
+
 ---
 
 ## 3. Command Workflows
