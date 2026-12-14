@@ -207,6 +207,7 @@ db.backup_saved: "[green]Sauvegarde vérifiée enregistrée :[/green] {path} (ap
 db.prune_dry_run: "[cyan]PURGE DRY-RUN[/cyan] — Appareils : {devices} | Seuil : {cutoff} | Audits : {audits} | Profils : {profiles} | Paquets : {packages} | Résultats : {findings}"
 db.prune_preview: "[yellow]APERÇU DE PURGE[/yellow] — Appareils : {devices} | Seuil : {cutoff} | Audits : {audits} | Profils : {profiles} | Paquets : {packages} | Résultats : {findings}"
 db.prune_confirm: "Supprimer définitivement de SQLite les lignes d'historique correspondantes ci-dessus ?"
+db.prune_selection_changed: "[yellow]La sélection de purge a changé pendant la confirmation. Aucune ligne supprimée ; affichage de l'aperçu mis à jour.[/yellow]"
 db.prune_cancelled: "Purge annulée. Aucune ligne supprimée."
 db.prune_done: "[green]Historique purgé :[/green] appareils_supprimés={devices}, audits_supprimés={audits}"
 db.prune_survivors_notice: "Note : Les sauvegardes, rapports exportés, dumps bruts et fichiers JSON de récupération restent conservés séparément."

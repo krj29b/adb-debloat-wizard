@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from adb_debloat_wizard.storage.database import (
+    CURRENT_SCHEMA_VERSION,
     DEFAULT_BUSY_TIMEOUT_MS,
     AmbiguousIdError,
     BackupExistsError,
@@ -17,6 +18,7 @@ from adb_debloat_wizard.storage.database import (
     check_database,
     connect_read_only,
     connect_read_write,
+    create_private_file,
     ensure_private_dir,
     resolve_data_dir,
     resolve_db_path,
@@ -28,7 +30,9 @@ from adb_debloat_wizard.storage.database import (
 from adb_debloat_wizard.storage.history import (
     PrunePreview,
     PruneResult,
+    PruneSelectionChangedError,
     SaveSnapshotResult,
+    compute_prune_selection_digest,
     execute_prune,
     get_audit_snapshot,
     get_latest_two_audits,
@@ -48,7 +52,6 @@ from adb_debloat_wizard.storage.identity import (
     resolve_or_create_device,
 )
 from adb_debloat_wizard.storage.migrations import (
-    CURRENT_SCHEMA_VERSION,
     MIGRATIONS,
     SCHEMA_V1_STATEMENTS,
     ensure_schema,
@@ -70,15 +73,18 @@ __all__ = [
     "MissingIdentityKeyError",
     "PrunePreview",
     "PruneResult",
+    "PruneSelectionChangedError",
     "RecordNotFoundError",
     "SaveSnapshotResult",
     "SchemaVersionError",
     "StorageError",
     "backup_database",
     "check_database",
+    "compute_prune_selection_digest",
     "compute_serial_hmac",
     "connect_read_only",
     "connect_read_write",
+    "create_private_file",
     "ensure_private_dir",
     "ensure_schema",
     "execute_prune",

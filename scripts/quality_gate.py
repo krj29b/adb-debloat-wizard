@@ -26,7 +26,23 @@ if TYPE_CHECKING:
 ROOT = Path(__file__).resolve().parents[1]
 RADON_ALLOWED_RANKS = frozenset({"A", "B"})
 FORBIDDEN_TRACKED_RE = re.compile(
-    r"(?i)(?:^|/)(?:android_audit/|audits/|audit_result\.(?:json|md)$|rollback_.*\.json$|.*\.sqlite3(?:-(?:wal|shm|journal))?$|installation\.key$)"
+    r"(?i)(?:^|/)(?:"
+    r"android_audit/"
+    r"|audits/"
+    r"|audit_result\.(?:json|md)$"
+    r"|rollback_.*\.json$"
+    r"|dump_meta\.json$"
+    r"|.*\.sqlite$"
+    r"|.*\.sqlite3(?:[.-].*)?$"
+    r"|.*\.db(?:[.-].*)?$"
+    r"|.*-(?:wal|shm|journal)$"
+    r"|.*\.bak(?:\..*)?$"
+    r"|installation\.key$"
+    r"|.*\.key$"
+    r"|.*\.pem$"
+    r"|\.env(?:\..*)?$"
+    r"|.*\.(?:local|private)\.ya?ml$"
+    r")"
 )
 
 

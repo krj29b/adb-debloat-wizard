@@ -12,17 +12,21 @@ from adb_debloat_wizard import adb, cli, i18n, models
 from adb_debloat_wizard.history import (
     AuditSnapshot,
     FindingSnapshot,
+    IncompatibleFindingError,
     PackageSnapshot,
     ProfileSnapshot,
 )
 from adb_debloat_wizard.storage import (
+    PruneSelectionChangedError,
     compute_serial_hmac,
     connect_read_only,
     connect_read_write,
     ensure_schema,
+    execute_prune,
     list_audits,
     list_devices,
     load_or_create_installation_key,
+    preview_prune,
     resolve_db_path,
     resolve_key_path,
     save_audit_snapshot,
@@ -451,3 +455,225 @@ def test_rollback_isolated_from_missing_locked_corrupt_and_future_db(
 
     assert len(observed_runs) == 4
     assert all(run == observed_runs[0] for run in observed_runs[1:])
+
+
+def _insert_extra_audit(
+    db_path: Path,
+    key_path: Path,
+    *,
+    serial: str,
+    audit_id: str,
+    captured_at: str,
+) -> None:
+    key = load_or_create_installation_key(key_path, db_path=db_path)
+    snap = AuditSnapshot(
+        audit_id=audit_id,
+        captured_at=captured_at,
+        recorded_at=captured_at,
+        source="live",
+        import_digest=None,
+        wizard_version="0.1.0",
+        android_version=None,
+        build_fingerprint=None,
+        provider="codex",
+        model=None,
+        prompt_template_hash=None,
+        profiles=(ProfileSnapshot(0, "complete", (PackageSnapshot(0, "com.ex.p", "enabled"),)),),
+        findings=(),
+    )
+    conn, _ = connect_read_write(db_path)
+    with closing(conn):
+        ensure_schema(conn, db_path=db_path)
+        save_audit_snapshot(conn, snap, serial_hmac=compute_serial_hmac(serial, key))
+
+
+def test_prune_rejects_concurrent_insert_and_same_count_replacement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    i18n.set_language("en")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("ADB_DEBLOAT_WIZARD_DATA_DIR", str(tmp_path / "data"))
+    db_path = resolve_db_path()
+    key_path = resolve_key_path()
+    dev1, dev2, a1, _a2, _a3 = _seed_two_devices_with_audits(db_path, key_path)
+
+    rec_dir = tmp_path / "audits" / "recovery"
+    rec_dir.mkdir(parents=True)
+    rec_file = rec_dir / "rollback_20261210_100000_tx1.json"
+    rec_file.write_text('{"schema_version": 2}', encoding="utf-8")
+
+    # 1) Direct storage check: whole-device delete fails on concurrent insert with zero deletions
+    with closing(connect_read_write(db_path)[0]) as rw:
+        initial_preview = preview_prune(rw, device_id=dev2, delete_device=True)
+        assert initial_preview.audit_count == 1
+        _insert_extra_audit(
+            db_path,
+            key_path,
+            serial="SER_DEV2",
+            audit_id="44444444-4444-4444-4444-444444444444",
+            captured_at="2026-06-03T10:00:00.000000Z",
+        )
+        with pytest.raises(PruneSelectionChangedError) as exc_changed:
+            execute_prune(rw, device_id=dev2, delete_device=True, expected_preview=initial_preview)
+        assert exc_changed.value.current_preview.audit_count == 2
+        assert len(list_audits(rw, device_id=dev2)) == 2
+
+    # 2) CLI --before prune: insertion during first confirm aborts, shows updated preview,
+    #    and rejecting the second confirm leaves all rows untouched.
+    answers = iter([True, False])
+    prompt_num = {"count": 0}
+
+    def _confirm_with_insert(*_a: object, **_k: object) -> object:
+        def _ask() -> bool:
+            prompt_num["count"] += 1
+            if prompt_num["count"] == 1:
+                _insert_extra_audit(
+                    db_path,
+                    key_path,
+                    serial="SER_DEV1",
+                    audit_id="55555555-5555-5555-5555-555555555555",
+                    captured_at="2025-12-05T10:00:00.000000Z",
+                )
+            return next(answers)
+
+        return type("_Ask", (), {"ask": staticmethod(_ask)})()
+
+    monkeypatch.setattr(questionary, "confirm", _confirm_with_insert)
+    capsys.readouterr()
+    _run_cli(monkeypatch, ["db", "prune", "--device", dev1, "--before", "2026-01-01"])
+    out = " ".join(capsys.readouterr().out.split())
+    assert "Prune selection changed during confirmation" in out
+    assert "Prune cancelled" in out
+    with closing(connect_read_only(db_path)) as ro:
+        assert len(list_audits(ro, device_id=dev1)) == 3
+
+    # 3) Same-count replacement: delete a1 and insert replacement matching --before during confirm
+    answers2 = iter([True, False])
+    prompt_num["count"] = 0
+
+    def _confirm_with_replace(*_a: object, **_k: object) -> object:
+        def _ask() -> bool:
+            prompt_num["count"] += 1
+            if prompt_num["count"] == 1:
+                with closing(connect_read_write(db_path)[0]) as rw_rep, transaction(rw_rep):
+                    rw_rep.execute("DELETE FROM audits WHERE audit_id = ?", (a1,))
+                _insert_extra_audit(
+                    db_path,
+                    key_path,
+                    serial="SER_DEV1",
+                    audit_id="66666666-6666-6666-6666-666666666666",
+                    captured_at="2025-12-06T10:00:00.000000Z",
+                )
+            return next(answers2)
+
+        return type("_Ask", (), {"ask": staticmethod(_ask)})()
+
+    monkeypatch.setattr(questionary, "confirm", _confirm_with_replace)
+    _run_cli(monkeypatch, ["db", "prune", "--device", dev1, "--before", "2026-01-01"])
+    out2 = " ".join(capsys.readouterr().out.split())
+    assert "Prune selection changed during confirmation" in out2
+    with closing(connect_read_only(db_path)) as ro:
+        remaining_ids = {item.audit_id for item in list_audits(ro, device_id=dev1)}
+        assert "55555555-5555-5555-5555-555555555555" in remaining_ids
+        assert "66666666-6666-6666-6666-666666666666" in remaining_ids
+
+    # 4) Unchanged selection deletes only approved rows and leaves recovery JSON untouched
+    monkeypatch.setattr(
+        questionary,
+        "confirm",
+        lambda *_a, **_k: type("_Ask", (), {"ask": lambda _s: True})(),
+    )
+    _run_cli(monkeypatch, ["db", "prune", "--device", dev1, "--before", "2026-01-01"])
+    assert "Pruned history" in capsys.readouterr().out
+    with closing(connect_read_only(db_path)) as ro:
+        assert len(list_audits(ro, device_id=dev1)) == 1
+        assert len(list_audits(ro, device_id=dev2)) == 2
+    assert rec_file.read_text(encoding="utf-8") == '{"schema_version": 2}'
+
+
+def test_audit_history_preparation_failures_keep_reports_and_skip_when_disabled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    i18n.set_language("en")
+    _setup_fake_dump_env(monkeypatch, tmp_path)
+    cfg_path = _write_config(tmp_path / "config.yml")
+
+    # 1) History disabled: zero history preparation functions may execute
+    for fn_name in (
+        "resolve_db_path",
+        "resolve_key_path",
+        "compute_prompt_template_hash",
+        "build_audit_snapshot",
+        "connect_read_write",
+        "save_audit_snapshot",
+    ):
+        monkeypatch.setattr(
+            cli,
+            fn_name,
+            lambda *_a, _n=fn_name, **_k: (_ for _ in ()).throw(
+                AssertionError(f"{_n} must not run when history is disabled")
+            ),
+        )
+    _run_cli(monkeypatch, ["audit", "--config", str(cfg_path)])
+    _run_cli(monkeypatch, ["audit", "--config", str(cfg_path), "--no-history"])
+    capsys.readouterr()
+    monkeypatch.undo()
+
+    # 2) Prompt read failure inside preparation keeps reports, runs AI/actions once, no DB created
+    _setup_fake_dump_env(monkeypatch, tmp_path)
+    agent_calls = {"n": 0}
+    disable_calls = {"n": 0}
+    orig_agent = cli.run_agent_with_retry
+    orig_disable = cli.execute_disable
+
+    def _count_agent(**kwargs: object) -> models.AuditReport:
+        agent_calls["n"] += 1
+        return orig_agent(**kwargs)  # type: ignore[arg-type]
+
+    def _count_disable(*args: object, **kwargs: object) -> list[object]:
+        disable_calls["n"] += 1
+        return orig_disable(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(cli, "run_agent_with_retry", _count_agent)
+    monkeypatch.setattr(cli, "execute_disable", _count_disable)
+    monkeypatch.setattr(
+        cli,
+        "compute_prompt_template_hash",
+        lambda *_a, **_k: (_ for _ in ()).throw(OSError("prompt unreadable")),
+    )
+    _run_cli(monkeypatch, ["audit", "--config", str(cfg_path), "--history"])
+    out_prompt = " ".join(capsys.readouterr().out.split())
+    assert "Failed to save history snapshot" in out_prompt
+    assert out_prompt.count("Failed to save history snapshot") == 1
+    assert agent_calls["n"] == 1
+    assert disable_calls["n"] == 1
+    assert not resolve_db_path().exists()
+    audit_dirs = sorted((tmp_path / "audits").glob("audit_*"))
+    assert (audit_dirs[-1] / "audit_result.json").exists()
+    assert (audit_dirs[-1] / "audit_result.md").exists()
+
+    # 3) Snapshot validation failure against an existing DB leaves row count unchanged
+    monkeypatch.undo()
+    _setup_fake_dump_env(monkeypatch, tmp_path)
+    _run_cli(monkeypatch, ["audit", "--config", str(cfg_path), "--history"])
+    capsys.readouterr()
+
+    monkeypatch.setattr(
+        cli,
+        "build_audit_snapshot",
+        lambda *_a, **_k: (_ for _ in ()).throw(IncompatibleFindingError("bad finding")),
+    )
+    _run_cli(monkeypatch, ["audit", "--config", str(cfg_path), "--history"])
+    out_snap = " ".join(capsys.readouterr().out.split())
+    assert "Failed to save history snapshot" in out_snap
+    with closing(connect_read_only(resolve_db_path())) as ro:
+        assert len(list_audits(ro)) == 1
+
+    # 4) Device operation failures remain independent and are NOT swallowed
+    monkeypatch.setattr(
+        cli,
+        "execute_disable",
+        lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError("device write failure")),
+    )
+    with pytest.raises(RuntimeError, match="device write failure"):
+        _run_cli(monkeypatch, ["audit", "--config", str(cfg_path), "--history"])

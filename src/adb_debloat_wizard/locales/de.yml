@@ -207,6 +207,7 @@ db.backup_saved: "[green]Verifiziertes Backup gespeichert:[/green] {path} (Gerä
 db.prune_dry_run: "[cyan]PRUNE DRY-RUN[/cyan] — Geräte: {devices} | Stichtag: {cutoff} | Audits: {audits} | Profile: {profiles} | Pakete: {packages} | Befunde: {findings}"
 db.prune_preview: "[yellow]PRUNE VORSCHAU[/yellow] — Geräte: {devices} | Stichtag: {cutoff} | Audits: {audits} | Profile: {profiles} | Pakete: {packages} | Befunde: {findings}"
 db.prune_confirm: "Die oben passenden Verlaufszeilen dauerhaft aus SQLite löschen?"
+db.prune_selection_changed: "[yellow]Die Bereinigungsauswahl hat sich während der Bestätigung geändert. Keine Zeilen gelöscht; aktualisierte Vorschau wird angezeigt.[/yellow]"
 db.prune_cancelled: "Bereinigung abgebrochen. Keine Zeilen gelöscht."
 db.prune_done: "[green]Verlauf bereinigt:[/green] gelöschte_geräte={devices}, gelöschte_audits={audits}"
 db.prune_survivors_notice: "Hinweis: Backups, exportierte Berichte, Rohdumps und Recovery-JSON-Dateien bleiben separat erhalten."

@@ -207,6 +207,7 @@ db.backup_saved: "[green]Verified backup saved:[/green] {path} (devices={devices
 db.prune_dry_run: "[cyan]PRUNE DRY-RUN[/cyan] — Devices: {devices} | Cutoff: {cutoff} | Audits: {audits} | Profiles: {profiles} | Packages: {packages} | Findings: {findings}"
 db.prune_preview: "[yellow]PRUNE PREVIEW[/yellow] — Devices: {devices} | Cutoff: {cutoff} | Audits: {audits} | Profiles: {profiles} | Packages: {packages} | Findings: {findings}"
 db.prune_confirm: "Permanently delete the matching history rows above from SQLite?"
+db.prune_selection_changed: "[yellow]Prune selection changed during confirmation. No rows were deleted; showing updated preview.[/yellow]"
 db.prune_cancelled: "Prune cancelled. No rows deleted."
 db.prune_done: "[green]Pruned history:[/green] deleted_devices={devices}, deleted_audits={audits}"
 db.prune_survivors_notice: "Note: Backups, exported reports, raw dumps, and recovery JSON files are preserved separately."

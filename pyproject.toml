@@ -23,8 +23,63 @@ keywords = ["android", "adb", "debloat", "privacy", "audit", "ai-agent", "shelte
 [project.scripts]
 adb-debloat-wizard = "adb_debloat_wizard.cli:main"
 
+[tool.hatch.build]
+exclude = [
+    "/.spec",
+    "/.venv",
+    "/dist",
+    "/build",
+    "**/__pycache__",
+    "*.py[oc]",
+    "*.sqlite",
+    "*.sqlite3",
+    "*.sqlite3-*",
+    "*.sqlite3.*",
+    "*.db",
+    "*.db-*",
+    "*.db.*",
+    "*-wal",
+    "*-shm",
+    "*-journal",
+    "*.bak",
+    "*.bak.*",
+    "installation.key",
+    "*.key",
+    "*.pem",
+    ".env",
+    ".env.*",
+    "*.local.yml",
+    "*.local.yaml",
+    "*.private.yml",
+    "*.private.yaml",
+    "android_audit",
+    "android_audit/**",
+    "audits",
+    "audits/**",
+    "audit_result.json",
+    "audit_result.md",
+    "rollback_*.json",
+    "dump_meta.json",
+]
+
+[tool.hatch.build.targets.sdist]
+only-include = [
+    "README.md",
+    "andro-dump.sh",
+    "config.yml",
+    "docs",
+    "pyproject.toml",
+    "scripts",
+    "src/adb_debloat_wizard",
+    "tests",
+    "wizard.py",
+]
+
 [tool.hatch.build.targets.wheel]
 packages = ["src/adb_debloat_wizard"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"config.yml" = "adb_debloat_wizard/config.yml"
 
 [dependency-groups]
 dev = [

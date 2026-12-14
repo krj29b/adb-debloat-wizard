@@ -207,6 +207,7 @@ db.backup_saved: "[green]Backup verificato salvato:[/green] {path} (dispositivi=
 db.prune_dry_run: "[cyan]PRUNE DRY-RUN[/cyan] — Dispositivi: {devices} | Limite: {cutoff} | Audit: {audits} | Profili: {profiles} | Pacchetti: {packages} | Risultati: {findings}"
 db.prune_preview: "[yellow]ANTEPRIMA PULIZIA[/yellow] — Dispositivi: {devices} | Limite: {cutoff} | Audit: {audits} | Profili: {profiles} | Pacchetti: {packages} | Risultati: {findings}"
 db.prune_confirm: "Eliminare definitivamente da SQLite le righe di cronologia corrispondenti sopra?"
+db.prune_selection_changed: "[yellow]La selezione di pulizia è cambiata durante la conferma. Nessuna riga eliminata; visualizzazione dell'anteprima aggiornata.[/yellow]"
 db.prune_cancelled: "Pulizia annullata. Nessuna riga eliminata."
 db.prune_done: "[green]Cronologia ripulita:[/green] dispositivi_eliminati={devices}, audit_eliminati={audits}"
 db.prune_survivors_notice: "Nota: Backup, report esportati, dump grezzi e file JSON di ripristino restano conservati separatamente."

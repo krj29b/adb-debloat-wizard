@@ -63,3 +63,5 @@
 "scripts/repo_map.py" = ["tests/test_repo_tools.py::RepositoryToolTests"]
 "scripts/select_tests.py" = ["tests/test_repo_tools.py::RepositoryToolTests"]
 "scripts/tests-impact.toml" = ["tests/test_repo_tools.py::RepositoryToolTests"]
+"scripts/inspect_archives.py" = ["tests/test_packaging_hygiene.py"]
+"tests/test_packaging_hygiene.py" = ["tests/test_packaging_hygiene.py"]

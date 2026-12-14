@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import sqlite3
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Literal, cast
 
@@ -22,6 +25,7 @@ from adb_debloat_wizard.history import (
 from adb_debloat_wizard.storage.database import (
     AmbiguousIdError,
     RecordNotFoundError,
+    StorageError,
     transaction,
 )
 from adb_debloat_wizard.storage.identity import resolve_or_create_device
@@ -43,6 +47,16 @@ class PrunePreview:
     package_count: int
     finding_count: int
     delete_device: bool
+    audit_ids: tuple[str, ...] = ()
+    selection_digest: str = ""
+
+
+class PruneSelectionChangedError(StorageError):
+    """Raised when the prune selection changed between preview and execution."""
+
+    def __init__(self, message: str, *, current_preview: PrunePreview) -> None:
+        super().__init__(message)
+        self.current_preview = current_preview
 
 
 @dataclass(frozen=True, slots=True)
@@ -443,24 +457,95 @@ def _build_prune_where(
     return resolved_device, where_sql, tuple(params)
 
 
+_PRUNE_SQL_CHUNK = 500
+
+
+def compute_prune_selection_digest(
+    *,
+    delete_device: bool,
+    device_ids: Sequence[str],
+    audit_ids: Sequence[str],
+) -> str:
+    """Compute a deterministic SHA-256 digest over the exact confirmed prune selection."""
+    payload = {
+        "delete_device": bool(delete_device),
+        "device_ids": sorted(set(device_ids)),
+        "audit_ids": sorted(set(audit_ids)),
+    }
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _prune_selection_matches(expected: PrunePreview, current: PrunePreview) -> bool:
+    expected_digest = expected.selection_digest or compute_prune_selection_digest(
+        delete_device=expected.delete_device,
+        device_ids=expected.device_ids,
+        audit_ids=expected.audit_ids,
+    )
+    current_digest = current.selection_digest or compute_prune_selection_digest(
+        delete_device=current.delete_device,
+        device_ids=current.device_ids,
+        audit_ids=current.audit_ids,
+    )
+    return (
+        expected.delete_device == current.delete_device
+        and expected.device_ids == current.device_ids
+        and expected.audit_ids == current.audit_ids
+        and expected_digest == current_digest
+    )
+
+
+def _count_table_for_audit_ids(
+    conn: sqlite3.Connection,
+    table: Literal["profiles", "packages", "findings"],
+    audit_ids: Sequence[str],
+) -> int:
+    total = 0
+    for idx in range(0, len(audit_ids), _PRUNE_SQL_CHUNK):
+        chunk = audit_ids[idx : idx + _PRUNE_SQL_CHUNK]
+        placeholders = ",".join("?" for _ in chunk)
+        total += int(
+            conn.execute(
+                f"SELECT COUNT(*) FROM {table} WHERE audit_id IN ({placeholders})",
+                chunk,
+            ).fetchone()[0]
+        )
+    return total
+
+
+def _delete_audits_by_ids(conn: sqlite3.Connection, audit_ids: Sequence[str]) -> int:
+    deleted = 0
+    for idx in range(0, len(audit_ids), _PRUNE_SQL_CHUNK):
+        chunk = audit_ids[idx : idx + _PRUNE_SQL_CHUNK]
+        placeholders = ",".join("?" for _ in chunk)
+        cur = conn.execute(f"DELETE FROM audits WHERE audit_id IN ({placeholders})", chunk)
+        deleted += cur.rowcount
+    return deleted
+
+
 def _compute_prune_preview(
     conn: sqlite3.Connection,
     *,
     device_id: str | None = None,
     before: str | None = None,
     delete_device: bool = False,
-) -> tuple[PrunePreview, str, tuple[object, ...], str | None]:
+) -> tuple[PrunePreview, str | None]:
     _validate_prune_args(device_id, before, delete_device)
     resolved_device, where_sql, params = _build_prune_where(conn, device_id, before)
     audit_rows = conn.execute(
         f"SELECT audit_id, device_id FROM audits {where_sql}",
         params,
     ).fetchall()
-    audit_ids = [str(row["audit_id"]) for row in audit_rows]
+    audit_ids = tuple(sorted(str(row["audit_id"]) for row in audit_rows))
     if delete_device and resolved_device is not None:
-        affected_devices = (resolved_device,)
+        affected_devices: tuple[str, ...] = (resolved_device,)
     else:
         affected_devices = tuple(sorted({str(row["device_id"]) for row in audit_rows}))
+    digest = compute_prune_selection_digest(
+        delete_device=delete_device,
+        device_ids=affected_devices,
+        audit_ids=audit_ids,
+    )
 
     if not audit_ids:
         return (
@@ -471,31 +556,15 @@ def _compute_prune_preview(
                 package_count=0,
                 finding_count=0,
                 delete_device=delete_device,
+                audit_ids=(),
+                selection_digest=digest,
             ),
-            where_sql,
-            params,
             resolved_device,
         )
 
-    placeholders = ",".join("?" for _ in audit_ids)
-    profile_count = int(
-        conn.execute(
-            f"SELECT COUNT(*) FROM profiles WHERE audit_id IN ({placeholders})",
-            audit_ids,
-        ).fetchone()[0]
-    )
-    package_count = int(
-        conn.execute(
-            f"SELECT COUNT(*) FROM packages WHERE audit_id IN ({placeholders})",
-            audit_ids,
-        ).fetchone()[0]
-    )
-    finding_count = int(
-        conn.execute(
-            f"SELECT COUNT(*) FROM findings WHERE audit_id IN ({placeholders})",
-            audit_ids,
-        ).fetchone()[0]
-    )
+    profile_count = _count_table_for_audit_ids(conn, "profiles", audit_ids)
+    package_count = _count_table_for_audit_ids(conn, "packages", audit_ids)
+    finding_count = _count_table_for_audit_ids(conn, "findings", audit_ids)
     return (
         PrunePreview(
             device_ids=affected_devices,
@@ -504,9 +573,9 @@ def _compute_prune_preview(
             package_count=package_count,
             finding_count=finding_count,
             delete_device=delete_device,
+            audit_ids=audit_ids,
+            selection_digest=digest,
         ),
-        where_sql,
-        params,
         resolved_device,
     )
 
@@ -519,7 +588,7 @@ def preview_prune(
     delete_device: bool = False,
 ) -> PrunePreview:
     """Count exact history rows affected by a prune or device deletion request."""
-    preview, _, _, _ = _compute_prune_preview(
+    preview, _ = _compute_prune_preview(
         conn, device_id=device_id, before=before, delete_device=delete_device
     )
     return preview
@@ -531,12 +600,18 @@ def execute_prune(
     device_id: str | None = None,
     before: str | None = None,
     delete_device: bool = False,
+    expected_preview: PrunePreview | None = None,
 ) -> PruneResult:
     """Delete matching audits or one entire device within one atomic transaction."""
     with transaction(conn):
-        preview, where_sql, params, resolved_device = _compute_prune_preview(
+        preview, resolved_device = _compute_prune_preview(
             conn, device_id=device_id, before=before, delete_device=delete_device
         )
+        if expected_preview is not None and not _prune_selection_matches(expected_preview, preview):
+            raise PruneSelectionChangedError(
+                "Prune selection changed after confirmation; no rows were deleted.",
+                current_preview=preview,
+            )
         if delete_device and resolved_device is not None:
             cur = conn.execute("DELETE FROM devices WHERE device_id = ?", (resolved_device,))
             return PruneResult(
@@ -544,9 +619,9 @@ def execute_prune(
                 deleted_devices=cur.rowcount,
                 deleted_audits=preview.audit_count,
             )
-        cur = conn.execute(f"DELETE FROM audits {where_sql}", params)
+        deleted_audits = _delete_audits_by_ids(conn, preview.audit_ids)
         return PruneResult(
             preview=preview,
             deleted_devices=0,
-            deleted_audits=cur.rowcount,
+            deleted_audits=deleted_audits,
         )

@@ -8,12 +8,11 @@ from pathlib import Path
 from uuid import uuid4
 
 from adb_debloat_wizard.storage.database import (
+    CURRENT_SCHEMA_VERSION,
     SchemaVersionError,
     backup_database,
     transaction,
 )
-
-CURRENT_SCHEMA_VERSION = 1
 
 SCHEMA_V1_STATEMENTS: tuple[str, ...] = (
     """

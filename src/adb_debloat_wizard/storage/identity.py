@@ -14,8 +14,8 @@ from uuid import uuid4
 from adb_debloat_wizard.storage.database import (
     MissingIdentityKeyError,
     StorageError,
+    create_private_file,
     ensure_private_dir,
-    restrict_file_permissions,
 )
 
 SERIAL_HMAC_DOMAIN_V1 = b"adb-debloat-wizard:device-serial:v1\x00"
@@ -67,17 +67,15 @@ def load_or_create_installation_key(key_path: Path, *, db_path: Path | None = No
 
     ensure_private_dir(key_path.parent)
     raw_key = secrets.token_bytes(KEY_BYTES)
-    try:
-        fd = os.open(key_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-    except FileExistsError:
+    if not create_private_file(key_path):
         return _wait_for_concurrent_key(key_path)
 
+    fd = os.open(key_path, os.O_WRONLY)
     try:
         os.write(fd, raw_key.hex().encode("ascii"))
         os.fsync(fd)
     finally:
         os.close(fd)
-    restrict_file_permissions(key_path)
     return raw_key
 
 

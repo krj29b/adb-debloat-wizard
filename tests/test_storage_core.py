@@ -1,6 +1,10 @@
 from __future__ import annotations
 
+import getpass
+import hashlib
 import sqlite3
+import stat
+import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
@@ -28,6 +32,7 @@ from adb_debloat_wizard.storage import (
     compute_serial_hmac,
     connect_read_only,
     connect_read_write,
+    ensure_private_dir,
     ensure_schema,
     get_audit_snapshot,
     get_schema_version,
@@ -198,20 +203,123 @@ def test_concurrent_schema_creation_and_competing_writers(tmp_path: Path) -> Non
         assert len(list_devices(ro)) == 4
 
 
-def test_newer_schema_version_refused_without_modification(tmp_path: Path) -> None:
-    db_path = tmp_path / "future.sqlite3"
-    conn, _ = connect_read_write(db_path)
-    with closing(conn):
-        ensure_schema(conn, db_path=db_path)
-        conn.execute("PRAGMA user_version = 99")
+def _capture_dir_perms(path: Path) -> object:
+    if sys.platform == "win32":
+        return subprocess.run(
+            ["icacls", str(path)],
+            check=True,
+            capture_output=True,
+            encoding="oem",
+            errors="replace",
+        ).stdout
+    return stat.S_IMODE(path.stat().st_mode)
 
-    with closing(connect_read_write(db_path)[0]) as conn2:
-        with pytest.raises(SchemaVersionError):
-            ensure_schema(conn2, db_path=db_path)
-        assert get_schema_version(conn2) == 99
+
+def _assert_private_perms(path: Path) -> None:
+    if sys.platform == "win32":
+        out = str(_capture_dir_perms(path))
+        ace_block = out.split("\n\n", maxsplit=1)[0]
+        raw_lines = [line.strip() for line in ace_block.splitlines() if line.strip()]
+        assert raw_lines
+        first = raw_lines[0]
+        prefix = str(path)
+        assert first.startswith(prefix)
+        aces = [first[len(prefix) :].strip(), *raw_lines[1:]]
+        aces = [ace for ace in aces if ace]
+        assert len(aces) == 1, f"Expected 1 private ACE, got: {aces}"
+        assert "(I)" not in aces[0], f"Unexpected inherited ACE: {aces[0]}"
+        assert "(F)" in aces[0]
+        assert getpass.getuser().lower() in aces[0].lower()
+        return
+    expected = 0o700 if path.is_dir() else 0o600
+    assert stat.S_IMODE(path.stat().st_mode) == expected
+
+
+def _file_sha256(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _create_future_schema_db(db_path: Path, journal_mode: str) -> None:
+    with closing(sqlite3.connect(db_path, isolation_level=None)) as raw:
+        raw.execute(f"PRAGMA journal_mode = {journal_mode.upper()}")
+        raw.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)")
+        raw.execute("INSERT INTO t (id) VALUES (1)")
+        raw.execute("PRAGMA user_version = 99")
+
+
+@pytest.mark.parametrize("journal_mode", ["delete", "wal"])
+def test_newer_schema_version_refused_without_modification(
+    tmp_path: Path, journal_mode: str
+) -> None:
+    db_path = tmp_path / f"future_{journal_mode}.sqlite3"
+    _create_future_schema_db(db_path, journal_mode)
+
+    with closing(connect_read_only(db_path)) as ro:
+        assert get_schema_version(ro) == 99
+        jm_row = ro.execute("PRAGMA journal_mode").fetchone()
+        assert jm_row is not None and str(jm_row[0]).lower() == journal_mode
+
+    before_sha = _file_sha256(db_path)
+    before_perms = _capture_dir_perms(db_path)
+    before_entries = sorted(p.name for p in tmp_path.iterdir())
+
+    with pytest.raises(SchemaVersionError):
+        connect_read_write(db_path)
 
     with pytest.raises(SchemaVersionError):
         check_database(db_path)
+
+    assert _file_sha256(db_path) == before_sha
+    assert _capture_dir_perms(db_path) == before_perms
+    assert sorted(p.name for p in tmp_path.iterdir()) == before_entries
+    with closing(connect_read_only(db_path)) as ro_after:
+        assert get_schema_version(ro_after) == 99
+        jm_after = ro_after.execute("PRAGMA journal_mode").fetchone()
+        assert jm_after is not None and str(jm_after[0]).lower() == journal_mode
+
+
+def test_future_schema_appearing_during_startup_rejected_without_mutation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from adb_debloat_wizard.storage import database as db_mod
+
+    # 1) Newer version appears between read-only preflight and RW WAL configuration
+    race_db = tmp_path / "race_open.sqlite3"
+    with closing(sqlite3.connect(race_db, isolation_level=None)) as raw:
+        raw.execute("PRAGMA journal_mode = DELETE")
+        raw.execute("PRAGMA user_version = 1")
+
+    orig_preflight = db_mod._preflight_existing_db_readonly
+
+    def _bump_after_preflight(
+        path: Path, *, busy_timeout_ms: int, expected_max_version: int
+    ) -> int:
+        ver = orig_preflight(
+            path, busy_timeout_ms=busy_timeout_ms, expected_max_version=expected_max_version
+        )
+        with closing(sqlite3.connect(path, isolation_level=None)) as racer:
+            racer.execute("PRAGMA user_version = 99")
+        return ver
+
+    monkeypatch.setattr(db_mod, "_preflight_existing_db_readonly", _bump_after_preflight)
+    with pytest.raises(SchemaVersionError):
+        connect_read_write(race_db)
+
+    with closing(connect_read_only(race_db)) as ro:
+        assert get_schema_version(ro) == 99
+        jm = ro.execute("PRAGMA journal_mode").fetchone()
+        assert jm is not None and str(jm[0]).lower() == "delete"
+
+    # 2) Newer version appears before ensure_schema's BEGIN IMMEDIATE lock
+    monkeypatch.undo()
+    lock_db = tmp_path / "race_migrate.sqlite3"
+    conn, _ = connect_read_write(lock_db)
+    with closing(conn):
+        with closing(sqlite3.connect(lock_db, isolation_level=None)) as racer:
+            racer.execute("PRAGMA user_version = 99")
+        with pytest.raises(SchemaVersionError):
+            ensure_schema(conn, db_path=lock_db)
+        assert get_schema_version(conn) == 99
 
 
 def test_failed_migration_rolls_back_and_creates_pre_upgrade_backup(tmp_path: Path) -> None:
@@ -340,3 +448,94 @@ def test_corrupt_database_rejected_by_check_and_connect(tmp_path: Path) -> None:
     bad_db.write_bytes(b"not a valid sqlite file at all")
     with pytest.raises(DatabaseCorruptError):
         check_database(bad_db)
+
+
+def test_existing_parent_permissions_preserved_and_new_private_paths_restricted(
+    tmp_path: Path,
+) -> None:
+    existing_db_parent = tmp_path / "custom_db_parent"
+    existing_db_parent.mkdir()
+    existing_backup_parent = tmp_path / "shared_backups"
+    existing_backup_parent.mkdir()
+    existing_key_parent = tmp_path / "shared_keys"
+    existing_key_parent.mkdir()
+
+    if sys.platform != "win32":
+        existing_db_parent.chmod(0o755)
+        existing_backup_parent.chmod(0o755)
+        existing_key_parent.chmod(0o755)
+
+    before_db_parent = _capture_dir_perms(existing_db_parent)
+    before_backup_parent = _capture_dir_perms(existing_backup_parent)
+    before_key_parent = _capture_dir_perms(existing_key_parent)
+
+    ensure_private_dir(existing_db_parent)
+    assert _capture_dir_perms(existing_db_parent) == before_db_parent
+
+    new_private_sub = existing_db_parent / "private_sub"
+    ensure_private_dir(new_private_sub)
+    assert _capture_dir_perms(existing_db_parent) == before_db_parent
+    _assert_private_perms(new_private_sub)
+
+    db_path = existing_db_parent / "history.sqlite3"
+    key_path = existing_key_parent / "installation.key"
+    key = load_or_create_installation_key(key_path, db_path=db_path)
+    assert _capture_dir_perms(existing_key_parent) == before_key_parent
+    _assert_private_perms(key_path)
+
+    with closing(connect_read_write(db_path)[0]) as conn:
+        ensure_schema(conn, db_path=db_path)
+        save_audit_snapshot(
+            conn, _sample_snapshot(), serial_hmac=compute_serial_hmac("SER_ACL", key)
+        )
+    assert _capture_dir_perms(existing_db_parent) == before_db_parent
+    _assert_private_perms(db_path)
+
+    # Backup success preserves existing destination parent permissions/ACL
+    backup_ok = existing_backup_parent / "ok_backup.sqlite3"
+    report = backup_database(db_path, backup_ok, key_path=key_path)
+    assert report.ok
+    assert _capture_dir_perms(existing_backup_parent) == before_backup_parent
+    _assert_private_perms(backup_ok)
+
+    # Backup failures also preserve existing destination parent permissions/ACL
+    with pytest.raises(BackupExistsError):
+        backup_database(db_path, backup_ok, key_path=key_path)
+    assert _capture_dir_perms(existing_backup_parent) == before_backup_parent
+
+    corrupt_src = tmp_path / "corrupt_src.sqlite3"
+    corrupt_src.write_bytes(b"corrupt")
+    with pytest.raises(DatabaseCorruptError):
+        backup_database(corrupt_src, existing_backup_parent / "fail_corrupt.sqlite3")
+    assert _capture_dir_perms(existing_backup_parent) == before_backup_parent
+
+    future_src = tmp_path / "future_src.sqlite3"
+    _create_future_schema_db(future_src, "delete")
+    with pytest.raises(SchemaVersionError):
+        backup_database(future_src, existing_backup_parent / "fail_future.sqlite3")
+    assert _capture_dir_perms(existing_backup_parent) == before_backup_parent
+
+
+def test_backup_secures_temp_file_before_writing_bytes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from adb_debloat_wizard.storage import database as db_mod
+
+    db_path = tmp_path / "src" / "history.sqlite3"
+    with closing(connect_read_write(db_path)[0]) as conn:
+        ensure_schema(conn, db_path=db_path)
+
+    observed: list[tuple[bool, int]] = []
+    orig_perform = db_mod._perform_sqlite_backup
+
+    def _spy_perform(source_db: Path, tmp_dest: Path, busy_timeout_ms: int) -> None:
+        observed.append((tmp_dest.exists(), tmp_dest.stat().st_size))
+        _assert_private_perms(tmp_dest)
+        orig_perform(source_db, tmp_dest, busy_timeout_ms)
+
+    monkeypatch.setattr(db_mod, "_perform_sqlite_backup", _spy_perform)
+    dest = tmp_path / "backups" / "secured.sqlite3"
+    report = backup_database(db_path, dest)
+    assert report.ok
+    assert observed == [(True, 0)]
+    _assert_private_perms(dest)

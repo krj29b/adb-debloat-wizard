@@ -14,6 +14,7 @@ from pathlib import Path
 from uuid import uuid4
 
 DEFAULT_BUSY_TIMEOUT_MS = 5000
+CURRENT_SCHEMA_VERSION = 1
 DB_FILENAME = "history.sqlite3"
 KEY_FILENAME = "installation.key"
 DATA_DIR_ENV = "ADB_DEBLOAT_WIZARD_DATA_DIR"
@@ -140,19 +141,29 @@ def _apply_windows_private_acl(path: Path, *, is_dir: bool) -> None:
     grant = f"{user}:(OI)(CI)F" if is_dir else f"{user}:F"
     try:
         subprocess.run(
-            ["icacls", str(path), "/inheritance:r", "/grant:r", grant],
+            [
+                "icacls",
+                str(path),
+                "/inheritance:r",
+                "/remove",
+                "*S-1-5-18",
+                "/remove",
+                "*S-1-5-32-544",
+                "/remove",
+                "*S-1-3-4",
+                "/grant:r",
+                grant,
+            ],
             check=False,
-            capture_output=True,
-            text=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
             timeout=5,
         )
     except (OSError, subprocess.SubprocessError):
         return
 
 
-def ensure_private_dir(path: Path) -> None:
-    """Create a private directory with owner-only permissions where supported."""
-    path.mkdir(parents=True, exist_ok=True, mode=0o700)
+def _harden_new_dir(path: Path) -> None:
     if sys.platform == "win32":
         _apply_windows_private_acl(path, is_dir=True)
         return
@@ -160,6 +171,47 @@ def ensure_private_dir(path: Path) -> None:
         path.chmod(0o700)
     except OSError:
         return
+
+
+def ensure_private_dir(path: Path) -> None:
+    """Create missing directories privately without altering existing directory permissions."""
+    if path.exists():
+        if not path.is_dir():
+            raise NotADirectoryError(f"Expected directory path, found non-directory: {path}")
+        return
+
+    missing: list[Path] = []
+    cursor = path
+    while not cursor.exists():
+        missing.append(cursor)
+        parent = cursor.parent
+        if parent == cursor:
+            break
+        cursor = parent
+    if cursor.exists() and not cursor.is_dir():
+        raise NotADirectoryError(f"Expected directory path, found non-directory: {cursor}")
+
+    for directory in reversed(missing):
+        try:
+            directory.mkdir(mode=0o700)
+        except FileExistsError:
+            if not directory.is_dir():
+                raise NotADirectoryError(
+                    f"Expected directory path, found non-directory: {directory}"
+                ) from None
+            continue
+        _harden_new_dir(directory)
+
+
+def create_private_file(path: Path) -> bool:
+    """Create a new empty file exclusively with owner-only permissions."""
+    try:
+        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    except FileExistsError:
+        return False
+    os.close(fd)
+    restrict_file_permissions(path)
+    return True
 
 
 def restrict_file_permissions(path: Path) -> None:
@@ -212,23 +264,76 @@ def _configure_wal_or_fallback(conn: sqlite3.Connection) -> str:
     return mode
 
 
-def connect_read_write(
-    db_path: Path, *, busy_timeout_ms: int = DEFAULT_BUSY_TIMEOUT_MS
+def _read_user_version(conn: sqlite3.Connection) -> int:
+    try:
+        row = conn.execute("PRAGMA user_version").fetchone()
+    except sqlite3.Error as exc:
+        raise _translate_sqlite_error(exc) from exc
+    return int(row[0]) if row is not None else 0
+
+
+def _preflight_existing_db_readonly(
+    db_path: Path,
+    *,
+    busy_timeout_ms: int,
+    expected_max_version: int,
+) -> int:
+    with closing(connect_read_only(db_path, busy_timeout_ms=busy_timeout_ms)) as conn:
+        version = _read_user_version(conn)
+        if version > expected_max_version:
+            raise SchemaVersionError(
+                f"Database schema version {version} is newer than supported v{expected_max_version}."
+            )
+        return version
+
+
+def _configure_open_rw_connection(
+    conn: sqlite3.Connection,
+    db_path: Path,
+    *,
+    busy_timeout_ms: int,
+    expected_max_version: int | None,
+) -> str:
+    conn.row_factory = sqlite3.Row
+    conn.execute(f"PRAGMA busy_timeout = {int(busy_timeout_ms)}")
+    _enable_foreign_keys(conn)
+    if expected_max_version is not None:
+        version = _read_user_version(conn)
+        if version > expected_max_version:
+            raise SchemaVersionError(
+                f"Database schema version {version} is newer than supported v{expected_max_version}."
+            )
+    mode = _configure_wal_or_fallback(conn)
+    restrict_db_sidecars(db_path)
+    return mode
+
+
+def _open_existing_read_write(
+    db_path: Path,
+    *,
+    busy_timeout_ms: int,
+    expected_max_version: int,
 ) -> tuple[sqlite3.Connection, str]:
-    """Open or create a read-write SQLite connection with verified pragmas."""
-    ensure_private_dir(db_path.parent)
+    _preflight_existing_db_readonly(
+        db_path,
+        busy_timeout_ms=busy_timeout_ms,
+        expected_max_version=expected_max_version,
+    )
+    uri = f"{db_path.resolve().as_uri()}?mode=rw"
     conn: sqlite3.Connection | None = None
     try:
         conn = sqlite3.connect(
-            db_path,
+            uri,
+            uri=True,
             timeout=busy_timeout_ms / 1000.0,
             isolation_level=None,
         )
-        conn.row_factory = sqlite3.Row
-        conn.execute(f"PRAGMA busy_timeout = {int(busy_timeout_ms)}")
-        _enable_foreign_keys(conn)
-        mode = _configure_wal_or_fallback(conn)
-        restrict_db_sidecars(db_path)
+        mode = _configure_open_rw_connection(
+            conn,
+            db_path,
+            busy_timeout_ms=busy_timeout_ms,
+            expected_max_version=expected_max_version,
+        )
     except sqlite3.Error as exc:
         if conn is not None:
             conn.close()
@@ -238,6 +343,63 @@ def connect_read_write(
             conn.close()
         raise
     return conn, mode
+
+
+def _init_new_read_write(
+    db_path: Path,
+    *,
+    busy_timeout_ms: int,
+    expected_max_version: int,
+) -> tuple[sqlite3.Connection, str]:
+    ensure_private_dir(db_path.parent)
+    if not create_private_file(db_path):
+        return _open_existing_read_write(
+            db_path,
+            busy_timeout_ms=busy_timeout_ms,
+            expected_max_version=expected_max_version,
+        )
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = sqlite3.connect(
+            db_path,
+            timeout=busy_timeout_ms / 1000.0,
+            isolation_level=None,
+        )
+        mode = _configure_open_rw_connection(
+            conn,
+            db_path,
+            busy_timeout_ms=busy_timeout_ms,
+            expected_max_version=None,
+        )
+    except sqlite3.Error as exc:
+        if conn is not None:
+            conn.close()
+        raise _translate_sqlite_error(exc) from exc
+    except Exception:
+        if conn is not None:
+            conn.close()
+        raise
+    return conn, mode
+
+
+def connect_read_write(
+    db_path: Path,
+    *,
+    busy_timeout_ms: int = DEFAULT_BUSY_TIMEOUT_MS,
+    expected_max_version: int = CURRENT_SCHEMA_VERSION,
+) -> tuple[sqlite3.Connection, str]:
+    """Open an existing database after read-only preflight or initialize a new private database."""
+    if db_path.exists():
+        return _open_existing_read_write(
+            db_path,
+            busy_timeout_ms=busy_timeout_ms,
+            expected_max_version=expected_max_version,
+        )
+    return _init_new_read_write(
+        db_path,
+        busy_timeout_ms=busy_timeout_ms,
+        expected_max_version=expected_max_version,
+    )
 
 
 def connect_read_only(
@@ -303,7 +465,7 @@ def check_database(
     db_path: Path,
     *,
     key_path: Path | None = None,
-    expected_max_version: int = 1,
+    expected_max_version: int = CURRENT_SCHEMA_VERSION,
     busy_timeout_ms: int = DEFAULT_BUSY_TIMEOUT_MS,
 ) -> DatabaseCheckReport:
     """Run read-only integrity, schema version, and foreign-key checks on a database."""
@@ -375,12 +537,17 @@ def _place_backup_without_overwrite(tmp_dest: Path, dest_path: Path) -> None:
         tmp_dest.unlink(missing_ok=True)
 
 
+def _cleanup_temp_backup_files(tmp_dest: Path) -> None:
+    for suffix in ("", "-wal", "-shm", "-journal"):
+        tmp_dest.with_name(f"{tmp_dest.name}{suffix}").unlink(missing_ok=True)
+
+
 def backup_database(
     source_db: Path,
     dest_path: Path,
     *,
     key_path: Path | None = None,
-    expected_max_version: int = 1,
+    expected_max_version: int = CURRENT_SCHEMA_VERSION,
     busy_timeout_ms: int = DEFAULT_BUSY_TIMEOUT_MS,
 ) -> DatabaseCheckReport:
     """Back up a SQLite database using the online backup API and verify integrity before finalizing."""
@@ -389,11 +556,18 @@ def backup_database(
     if dest_path.exists():
         raise BackupExistsError(f"Backup destination already exists: {dest_path}")
 
+    _preflight_existing_db_readonly(
+        source_db,
+        busy_timeout_ms=busy_timeout_ms,
+        expected_max_version=expected_max_version,
+    )
     ensure_private_dir(dest_path.parent)
     tmp_dest = dest_path.with_name(f".{dest_path.name}.{uuid4().hex[:8]}.tmp")
+    if not create_private_file(tmp_dest):
+        raise StorageError(f"Temporary backup path collision: {tmp_dest}")
     try:
         _perform_sqlite_backup(source_db, tmp_dest, busy_timeout_ms)
-        restrict_file_permissions(tmp_dest)
+        restrict_db_sidecars(tmp_dest)
         report = check_database(
             tmp_dest,
             key_path=key_path,
@@ -408,7 +582,7 @@ def backup_database(
         _place_backup_without_overwrite(tmp_dest, dest_path)
         restrict_file_permissions(dest_path)
     finally:
-        tmp_dest.unlink(missing_ok=True)
+        _cleanup_temp_backup_files(tmp_dest)
 
     return DatabaseCheckReport(
         db_path=dest_path,

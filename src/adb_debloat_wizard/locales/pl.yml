@@ -207,6 +207,7 @@ db.backup_saved: "[green]Zapisano zweryfikowaną kopię zapasową:[/green] {path
 db.prune_dry_run: "[cyan]PRUNE DRY-RUN[/cyan] — Urządzenia: {devices} | Granica: {cutoff} | Audyty: {audits} | Profile: {profiles} | Pakiety: {packages} | Wnioski: {findings}"
 db.prune_preview: "[yellow]PODGLĄD CZYSZCZENIA[/yellow] — Urządzenia: {devices} | Granica: {cutoff} | Audyty: {audits} | Profile: {profiles} | Pakiety: {packages} | Wnioski: {findings}"
 db.prune_confirm: "Czy trwale usunąć powyższe pasujące rekordy historii z bazy SQLite?"
+db.prune_selection_changed: "[yellow]Zakres czyszczenia zmienił się podczas potwierdzania. Nic nie usunięto; wyświetlono zaktualizowany podgląd.[/yellow]"
 db.prune_cancelled: "Anulowano czyszczenie. Nic nie usunięto."
 db.prune_done: "[green]Wyczyszczono historię:[/green] usunięte_urządzenia={devices}, usunięte_audyty={audits}"
 db.prune_survivors_notice: "Uwaga: Kopie zapasowe, wyeksportowane raporty, surowe zrzuty i pliki JSON odzyskiwania pozostają nienaruszone."

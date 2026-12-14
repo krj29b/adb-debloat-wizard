@@ -90,8 +90,12 @@ from adb_debloat_wizard.recovery import (
     load_recovery_record,
 )
 from adb_debloat_wizard.storage import (
+    CURRENT_SCHEMA_VERSION,
     BackupExistsError,
     MissingIdentityKeyError,
+    PrunePreview,
+    PruneResult,
+    PruneSelectionChangedError,
     SchemaVersionError,
     StorageError,
     backup_database,
@@ -598,21 +602,22 @@ def _persist_audit_history(
     include_reasons: bool,
     db_override: Path | None,
 ) -> None:
-    db_path = resolve_db_path(db_override)
-    key_path = resolve_key_path(data_dir=db_path.parent if db_override is not None else None)
-    provider_summary = describe_provider(agent_name, agent_cfg)  # type: ignore[arg-type]
-    prompt_hash = compute_prompt_template_hash(prompt_path)
-    snapshot = build_audit_snapshot(
-        audit_dir,
-        report,
-        audit_id=audit_id,
-        source="live",
-        provider=provider_summary.name,
-        model=provider_summary.model,
-        prompt_template_hash=prompt_hash,
-        include_reasons=include_reasons,
-    )
+    key_path: Path | None = None
     try:
+        db_path = resolve_db_path(db_override)
+        key_path = resolve_key_path(data_dir=db_path.parent if db_override is not None else None)
+        provider_summary = describe_provider(agent_name, agent_cfg)  # type: ignore[arg-type]
+        prompt_hash = compute_prompt_template_hash(prompt_path)
+        snapshot = build_audit_snapshot(
+            audit_dir,
+            report,
+            audit_id=audit_id,
+            source="live",
+            provider=provider_summary.name,
+            model=provider_summary.model,
+            prompt_template_hash=prompt_hash,
+            include_reasons=include_reasons,
+        )
         key = load_or_create_installation_key(key_path, db_path=db_path)
         serial_hmac = compute_serial_hmac(serial, key)
         conn, _ = connect_read_write(db_path)
@@ -626,7 +631,7 @@ def _persist_audit_history(
         )
     except MissingIdentityKeyError:
         console.print(t("history.save_failed_missing_key", key_path=key_path))
-    except (StorageError, sqlite3.Error, OSError, ValueError) as exc:
+    except (StorageError, sqlite3.Error, OSError, ValueError, RuntimeError) as exc:
         console.print(t("history.save_failed", error=exc))
 
 
@@ -635,7 +640,6 @@ def _run_audit_command(args: argparse.Namespace) -> None:
     set_language(args.lang or cfg.language)
 
     save_history = _resolve_history_preference(args, cfg)
-    audit_id = str(uuid4())
 
     agent_name, agent_cfg = _resolve_agent_config(cfg, args)
     audit_dir, adb, serial = _prepare_audit_source(args)
@@ -659,7 +663,7 @@ def _run_audit_command(args: argparse.Namespace) -> None:
     _write_audit_artifacts(audit_dir, report)
     if save_history and serial is not None:
         _persist_audit_history(
-            audit_id=audit_id,
+            audit_id=str(uuid4()),
             audit_dir=audit_dir,
             report=report,
             serial=serial,
@@ -718,9 +722,9 @@ def _open_readonly_checked(db_override: Path | None) -> sqlite3.Connection:
     try:
         row = conn.execute("PRAGMA user_version").fetchone()
         version = int(row[0]) if row is not None else 0
-        if version > 1:
+        if version > CURRENT_SCHEMA_VERSION:
             raise SchemaVersionError(
-                f"Database schema version {version} is newer than supported v1."
+                f"Database schema version {version} is newer than supported v{CURRENT_SCHEMA_VERSION}."
             )
     except Exception:
         conn.close()
@@ -839,6 +843,40 @@ def _run_db_backup(args: argparse.Namespace) -> None:
     )
 
 
+def _preview_prune_readonly(args: argparse.Namespace, cutoff: str | None) -> PrunePreview:
+    with closing(_open_readonly_checked(args.db)) as ro_conn:
+        return preview_prune(
+            ro_conn,
+            device_id=args.device,
+            before=cutoff,
+            delete_device=args.delete_device,
+        )
+
+
+def _execute_confirmed_prune(
+    db_path: Path,
+    args: argparse.Namespace,
+    cutoff: str | None,
+    expected_preview: PrunePreview,
+) -> PruneResult:
+    conn, _ = connect_read_write(db_path)
+    try:
+        ensure_schema(conn, db_path=db_path)
+        return execute_prune(
+            conn,
+            device_id=args.device,
+            before=cutoff,
+            delete_device=args.delete_device,
+            expected_preview=expected_preview,
+        )
+    finally:
+        conn.close()
+
+
+def _prune_has_targets(preview: PrunePreview, *, delete_device: bool) -> bool:
+    return preview.audit_count > 0 or bool(delete_device and preview.device_ids)
+
+
 def _run_db_prune(args: argparse.Namespace) -> None:
     db_path = resolve_db_path(args.db)
     if not db_path.exists():
@@ -846,41 +884,28 @@ def _run_db_prune(args: argparse.Namespace) -> None:
         sys.exit(EXIT_ERROR)
     try:
         cutoff = parse_prune_cutoff(args.before) if args.before is not None else None
-        with closing(_open_readonly_checked(args.db)) as ro_conn:
-            preview = preview_prune(
-                ro_conn,
-                device_id=args.device,
-                before=cutoff,
-                delete_device=args.delete_device,
-            )
+        preview = _preview_prune_readonly(args, cutoff)
     except (StorageError, sqlite3.Error, OSError, ValueError) as exc:
         console.print(t("history.db_error", error=exc))
         sys.exit(EXIT_ERROR)
 
-    print_prune_preview(preview, cutoff=cutoff, dry_run=args.dry_run)
-    if args.dry_run or (
-        preview.audit_count == 0 and not (args.delete_device and preview.device_ids)
-    ):
-        return
-    if not questionary.confirm(t("db.prune_confirm"), default=False).ask():
-        console.print(t("db.prune_cancelled"))
-        return
-
-    try:
-        conn, _ = connect_read_write(db_path)
+    while True:
+        print_prune_preview(preview, cutoff=cutoff, dry_run=args.dry_run)
+        if args.dry_run or not _prune_has_targets(preview, delete_device=args.delete_device):
+            return
+        if not questionary.confirm(t("db.prune_confirm"), default=False).ask():
+            console.print(t("db.prune_cancelled"))
+            return
         try:
-            ensure_schema(conn, db_path=db_path)
-            result = execute_prune(
-                conn,
-                device_id=args.device,
-                before=cutoff,
-                delete_device=args.delete_device,
-            )
-        finally:
-            conn.close()
-    except (StorageError, sqlite3.Error, OSError, ValueError) as exc:
-        console.print(t("history.db_error", error=exc))
-        sys.exit(EXIT_ERROR)
+            result = _execute_confirmed_prune(db_path, args, cutoff, preview)
+            break
+        except PruneSelectionChangedError as changed:
+            console.print(t("db.prune_selection_changed"))
+            preview = changed.current_preview
+        except (StorageError, sqlite3.Error, OSError, ValueError) as exc:
+            console.print(t("history.db_error", error=exc))
+            sys.exit(EXIT_ERROR)
+
     console.print(t("db.prune_done", devices=result.deleted_devices, audits=result.deleted_audits))
     console.print(t("db.prune_survivors_notice"))
 

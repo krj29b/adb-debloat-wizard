@@ -207,6 +207,7 @@ db.backup_saved: "[green]Respaldo verificado guardado:[/green] {path} (dispositi
 db.prune_dry_run: "[cyan]PRUNE DRY-RUN[/cyan] — Dispositivos: {devices} | Límite: {cutoff} | Auditorías: {audits} | Perfiles: {profiles} | Paquetes: {packages} | Hallazgos: {findings}"
 db.prune_preview: "[yellow]VISTA PREVIA DE DEPURACIÓN[/yellow] — Dispositivos: {devices} | Límite: {cutoff} | Auditorías: {audits} | Perfiles: {profiles} | Paquetes: {packages} | Hallazgos: {findings}"
 db.prune_confirm: "¿Eliminar permanentemente de SQLite las filas del historial anteriores?"
+db.prune_selection_changed: "[yellow]La selección de depuración cambió durante la confirmación. No se eliminó ninguna fila; se muestra la vista previa actualizada.[/yellow]"
 db.prune_cancelled: "Depuración cancelada. No se eliminó ninguna fila."
 db.prune_done: "[green]Historial depurado:[/green] dispositivos_eliminados={devices}, auditorías_eliminadas={audits}"
 db.prune_survivors_notice: "Nota: Las copias de seguridad, informes exportados, volcados sin procesar y archivos JSON de recuperación se conservan por separado."

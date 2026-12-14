@@ -132,6 +132,34 @@ Read this file before designing or modifying recovery/rollback logic, ADB state 
 
 ---
 
+## SQLite Storage, History Maintenance & Packaging
+
+### 20. Applying private permissions/ACLs to existing parent directories
+- **Attempt / Trap**: Running `ensure_private_dir(path)` (`chmod 0o700` / `icacls /inheritance:r`) unconditionally on `db_path.parent`, `key_path.parent`, or `dest_path.parent` (e.g., during `backup_database()` or custom `--db` paths).
+- **Why it failed**: When the parent directory already existed (such as a user-chosen backup folder or shared directory), `ensure_private_dir` overwrote its mode/ACLs from `0755` to `0700`, breaking access to unrelated files (Audit 004 `S401`). On Windows, `os.mkdir(..., 0o700)` in Python 3.12 also sets explicit `SYSTEM`/`Administrators`/`OWNER RIGHTS` ACEs that `icacls /inheritance:r` alone does not remove.
+- **Use instead**: Create only missing directory segments in `ensure_private_dir()` without modifying any existing directory; create private files exclusively with `create_private_file()` (`O_CREAT | O_EXCL` + `restrict_file_permissions()`) before writing secret/database bytes; on Windows, combine `/inheritance:r /remove *S-1-5-18 /remove *S-1-5-32-544 /remove *S-1-3-4 /grant:r` in `_apply_windows_private_acl()`.
+- **Ref**: `src/adb_debloat_wizard/storage/database.py`, `src/adb_debloat_wizard/storage/identity.py`, `.spec/audits/audit-004.md` (`S401`).
+
+### 21. Enabling WAL mode before read-only schema version preflight
+- **Attempt / Trap**: Opening an existing SQLite database read-write and running `PRAGMA journal_mode = WAL` inside `connect_read_write()` before checking `PRAGMA user_version` in `ensure_schema()`.
+- **Why it failed**: Opening a newer unsupported schema (e.g. `user_version = 99`) raised `SchemaVersionError` in `ensure_schema()`, but `connect_read_write()` had already mutated the database's persistent journal mode from `DELETE` to `WAL` and touched file permissions (Audit 004 `S403`).
+- **Use instead**: Preflight existing databases via read-only URI (`?mode=ro`) in `_preflight_existing_db_readonly()`, re-check `PRAGMA user_version` on the RW handle before configuring WAL, and retain the locked `BEGIN IMMEDIATE` check in `ensure_schema()`.
+- **Ref**: `src/adb_debloat_wizard/storage/database.py`, `src/adb_debloat_wizard/storage/migrations.py`, `.spec/audits/audit-004.md` (`S403`).
+
+### 22. Recalculating prune scope after confirmation without selection digest verification
+- **Attempt / Trap**: Previewing `db prune` counts on a read-only connection, prompting the user, and then re-running `WHERE` queries inside `execute_prune()` without verifying the exact matched IDs.
+- **Why it failed**: Concurrent inserts or same-count replacements between preview and confirmation silently expanded or altered which rows were deleted (Audit 004 `S402`).
+- **Use instead**: Include sorted `audit_ids`, `device_ids`, and a canonical SHA-256 `selection_digest` in `PrunePreview`; verify `_prune_selection_matches()` inside `execute_prune()`'s `BEGIN IMMEDIATE` transaction, raising `PruneSelectionChangedError` (rolling back with zero writes) so the CLI displays the updated preview and requests fresh confirmation outside any lock.
+- **Ref**: `src/adb_debloat_wizard/storage/history.py`, `src/adb_debloat_wizard/cli.py`, `.spec/audits/audit-004.md` (`S402`).
+
+### 23. Relying solely on `.gitignore` to keep SQLite migration backups out of release archives
+- **Attempt / Trap**: Assuming `.gitignore` rules for `*.sqlite3` and `*.sqlite3-wal` prevent private storage artifacts from entering `sdist`/wheel distributions, and preparing optional history snapshots outside `_persist_audit_history`'s `try/except` block.
+- **Why it failed**: `history.sqlite3.pre_v2_<hex>.bak` (and unignored sidecars/keys) could be packaged by Hatchling in an unignored or non-git tree (Audit 004 `S404`), and failures in `compute_prompt_template_hash` or `build_audit_snapshot` interrupted the main audit workflow instead of emitting a warning (Audit 004 `S405`).
+- **Use instead**: Enforce an explicit `[tool.hatch.build.targets.sdist] only-include` allowlist plus `[tool.hatch.build] exclude` in `pyproject.toml`, extend `FORBIDDEN_TRACKED_RE` in `scripts/quality_gate.py`, inspect built archives with `scripts/inspect_archives.py` (including SQLite magic-byte checks), and wrap all optional history preparation inside `_persist_audit_history`'s error boundary.
+- **Ref**: `pyproject.toml`, `scripts/inspect_archives.py`, `scripts/quality_gate.py`, `src/adb_debloat_wizard/cli.py`, `.spec/audits/audit-004.md` (`S404`, `S405`).
+
+---
+
 ## Entry Template
 
 When adding a newly discovered, verified dead end, keep it concise and factual (do not log typos, transient environment glitches, or trivial one-off bugs):

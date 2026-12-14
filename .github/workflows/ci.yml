@@ -58,7 +58,13 @@ jobs:
               tmp_path = Path(tmp)
               dist_dir = tmp_path / "dist"
               venv_dir = tmp_path / "venv"
-              subprocess.run(["uv", "build", "--wheel", "--out-dir", str(dist_dir)], check=True)
+              subprocess.run(["uv", "build", "--out-dir", str(dist_dir)], check=True)
+              archives = sorted([*dist_dir.glob("*.whl"), *dist_dir.glob("*.tar.gz")])
+              assert len(archives) == 2, f"Expected wheel and sdist, got: {archives}"
+              subprocess.run(
+                  ["uv", "run", "python", "scripts/inspect_archives.py", *(str(p) for p in archives)],
+                  check=True,
+              )
               wheel = next(dist_dir.glob("*.whl"))
               subprocess.run(["uv", "venv", str(venv_dir)], check=True)
               py = venv_dir / ("Scripts/python.exe" if (venv_dir / "Scripts/python.exe").exists() else "bin/python")
