@@ -1,0 +1,49 @@
+[impact]
+
+# Exact repository-relative POSIX paths and directory prefixes ending in "/".
+# Shared/cross-cutting modules (models.py, adb.py, cli.py, wizard.py, pyproject.toml,
+# scripts/quality_gate.py, etc.) are intentionally unmapped so edits widen safely
+# to the full default pytest suite.
+"src/adb_debloat_wizard/llm_api.py" = ["tests/test_llm_api.py"]
+"src/adb_debloat_wizard/agent.py" = [
+    "tests/test_llm_api.py",
+    "tests/test_planner_and_privacy.py",
+    "tests/test_wizard.py",
+]
+"src/adb_debloat_wizard/planner.py" = [
+    "tests/test_planner_and_privacy.py",
+    "tests/test_operations_and_cli.py",
+]
+"src/adb_debloat_wizard/recovery.py" = [
+    "tests/test_recovery.py",
+    "tests/test_operations_and_cli.py",
+]
+"src/adb_debloat_wizard/operations.py" = ["tests/test_operations_and_cli.py"]
+"src/adb_debloat_wizard/presentation.py" = [
+    "tests/test_operations_and_cli.py",
+    "tests/test_recovery.py",
+    "tests/test_wizard.py",
+]
+"src/adb_debloat_wizard/i18n.py" = [
+    "tests/test_planner_and_privacy.py",
+    "tests/test_operations_and_cli.py",
+    "tests/test_wizard.py",
+]
+"src/adb_debloat_wizard/locales/" = [
+    "tests/test_planner_and_privacy.py",
+    "tests/test_operations_and_cli.py",
+    "tests/test_wizard.py",
+]
+"src/adb_debloat_wizard/prompt.md" = ["tests/test_wizard.py"]
+"config.yml" = ["tests/test_wizard.py", "tests/test_llm_api.py"]
+
+"tests/test_llm_api.py" = ["tests/test_llm_api.py"]
+"tests/test_operations_and_cli.py" = ["tests/test_operations_and_cli.py"]
+"tests/test_planner_and_privacy.py" = ["tests/test_planner_and_privacy.py"]
+"tests/test_recovery.py" = ["tests/test_recovery.py"]
+"tests/test_wizard.py" = ["tests/test_wizard.py"]
+"tests/test_repo_tools.py" = ["tests/test_repo_tools.py::RepositoryToolTests"]
+
+"scripts/repo_map.py" = ["tests/test_repo_tools.py::RepositoryToolTests"]
+"scripts/select_tests.py" = ["tests/test_repo_tools.py::RepositoryToolTests"]
+"scripts/tests-impact.toml" = ["tests/test_repo_tools.py::RepositoryToolTests"]

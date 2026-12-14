@@ -1,0 +1,27 @@
+# Repository navigation map
+
+## Module ownership
+
+| Path | Responsibility |
+|---|---|
+| `wizard.py` | Standalone PEP 723 CLI launcher |
+| `src/adb_debloat_wizard/cli.py` | CLI routing (`audit`, `harden`, `rollback`) and prompts |
+| `src/adb_debloat_wizard/operations.py` | Prompt-free disable, uninstall, restrict, and hardening workflows |
+| `src/adb_debloat_wizard/presentation.py` | Rich terminal UI and Markdown report rendering |
+| `src/adb_debloat_wizard/adb.py` | Bounded ADB runner, tri-state readers, and dumps |
+| `src/adb_debloat_wizard/planner.py` | Deterministic eligibility, conflict checks, and write guards |
+| `src/adb_debloat_wizard/recovery.py` | Atomic recovery journal, reconciliation, and v1 migration |
+| `src/adb_debloat_wizard/agent.py`, `src/adb_debloat_wizard/llm_api.py` | Isolated CLI/API LLM orchestration and retry loop |
+| `src/adb_debloat_wizard/models.py` | Pydantic v2 schemas and dump verification |
+| `src/adb_debloat_wizard/i18n.py`, `src/adb_debloat_wizard/locales/`, `src/adb_debloat_wizard/prompt.md` | Packaged YAML translations and bundled audit prompt |
+| `config.yml`, `andro-dump.sh` | Agent/language config and standalone shell dumper |
+| `tests/` | Offline pytest suite (unit, recovery, CLI, tooling) |
+| `scripts/repo_map.py`, `scripts/select_tests.py`, `scripts/tests-impact.toml` | Symbol locations and change-aware test planning |
+| `scripts/quality_gate.py` | Full local/CI static, hygiene, and pytest gate |
+
+## Documentation routing
+
+- [System architecture and data flow](../architecture.md)
+- [Project overview and usage](../../README.md)
+- [Test selection and fallback](test-impact-map.md)
+- [Failed approaches](../../DEAD_ENDS.md)

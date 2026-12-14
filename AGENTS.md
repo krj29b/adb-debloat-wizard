@@ -22,7 +22,15 @@ Interactive Android ADB privacy/bloatware audit and debloat wizard packaged unde
 - `src/adb_debloat_wizard/locales/*.yml` — Packaged translation catalogs (`en.yml`, `pl.yml`, `de.yml`, `fr.yml`, `it.yml`, `es.yml`). `en.yml` is the canonical fallback.
 - `config.yml` — Default `language`, `active_agent`, and CLI/API agent definitions (`pass_env` allowlists for CLI agents).
 - `scripts/quality_gate.py` — Strict local/CI gate (Ruff format/lint/C90, Pyright, Radon A/B, Unref, locale parity, repo hygiene, Pytest with branch coverage).
+- `scripts/repo_map.py`, `scripts/select_tests.py`, `scripts/tests-impact.toml` — Static symbol locator and change-aware targeted test planner.
 - `DEAD_ENDS.md` — Curated log of failed approaches, audited pitfalls, and platform dead ends to avoid repeating.
+
+## Navigation, Skills & Targeted Testing
+
+- Start repository discovery with [docs/development/architecture-map.md](docs/development/architecture-map.md) and `.agents/skills/architecture-navigation/SKILL.md` (`uv run python scripts/repo_map.py`).
+- Use `.agents/skills/targeted-testing/SKILL.md` and [docs/development/test-impact-map.md](docs/development/test-impact-map.md) (`uv run python scripts/select_tests.py`) for local iteration; run `uv run python scripts/quality_gate.py` before commit.
+- Follow `.agents/skills/context-efficient-coding/SKILL.md` to minimize context usage.
+- Check [DEAD_ENDS.md](DEAD_ENDS.md) before attempting non-obvious workarounds, and log any abandoned approach there.
 
 ## Running & Verifying Changes
 
