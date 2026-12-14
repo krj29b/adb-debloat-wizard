@@ -22,6 +22,7 @@ Interactive Android ADB privacy/bloatware audit and debloat wizard packaged unde
 - `src/adb_debloat_wizard/locales/*.yml` — Packaged translation catalogs (`en.yml`, `pl.yml`, `de.yml`, `fr.yml`, `it.yml`, `es.yml`). `en.yml` is the canonical fallback.
 - `config.yml` — Default `language`, `active_agent`, and CLI/API agent definitions (`pass_env` allowlists for CLI agents).
 - `scripts/quality_gate.py` — Strict local/CI gate (Ruff format/lint/C90, Pyright, Radon A/B, Unref, locale parity, repo hygiene, Pytest with branch coverage).
+- `DEAD_ENDS.md` — Curated log of failed approaches, audited pitfalls, and platform dead ends to avoid repeating.
 
 ## Running & Verifying Changes
 
@@ -46,6 +47,13 @@ uv pip install --python /tmp/wheel-smoke dist/*.whl
 ```
 
 When modifying `src/adb_debloat_wizard/locales/*.yml` or `src/`, run `uv run python scripts/quality_gate.py` to verify 100% key parity across all locale files and ensure every `t("...")` key exists in `en.yml`.
+
+## Dead Ends (`DEAD_ENDS.md`)
+
+- **Consult before changing core invariants**: Read [DEAD_ENDS.md](DEAD_ENDS.md) before modifying recovery/rollback logic, ADB state readers, agent execution/configuration, packaging, or Android hardening options.
+- **Do not repeat rejected designs**: Never re-introduce a documented dead end without explicit user approval and new verified evidence that the underlying constraint changed.
+- **Append verified findings**: When you hit and verify a non-obvious architectural, Android/ADB, packaging, or Windows dead end, add a concise entry using the **Entry Template** at the bottom of [DEAD_ENDS.md](DEAD_ENDS.md) (including what was tried, why it failed, the working alternative, and exact file/symbol/test/audit references).
+- **Keep it high-signal**: Do not log typos, transient network/environment glitches, or trivial one-off bugs.
 
 ## Architecture & Invariants
 
