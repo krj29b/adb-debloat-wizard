@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import sqlite3
 import sys
 from contextlib import closing
@@ -8,7 +9,7 @@ from pathlib import Path
 import pytest
 import questionary
 
-from adb_debloat_wizard import adb, cli, i18n, models
+from adb_debloat_wizard import adb, cli, i18n, models, recovery
 from adb_debloat_wizard.history import (
     AuditSnapshot,
     FindingSnapshot,
@@ -677,3 +678,163 @@ def test_audit_history_preparation_failures_keep_reports_and_skip_when_disabled(
     )
     with pytest.raises(RuntimeError, match="device write failure"):
         _run_cli(monkeypatch, ["audit", "--config", str(cfg_path), "--history"])
+
+
+def test_import_legacy_audit_idempotent_and_validation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("ADB_DEBLOAT_WIZARD_DATA_DIR", str(tmp_path / "data"))
+    dump_dir = tmp_path / "legacy_dump"
+    dump_dir.mkdir(parents=True)
+    (dump_dir / "users_ids.txt").write_text("0\n", encoding="utf-8")
+    (dump_dir / "packages_u0_enabled.txt").write_text(
+        "package:com.example.bloat\n", encoding="utf-8"
+    )
+    (dump_dir / "running_services.txt").write_text("", encoding="utf-8")
+    (dump_dir / "dump_meta.json").write_text(
+        json.dumps(
+            {
+                "created_at": "2026-06-01T12:00:00Z",
+                "device_serial": "LEGACY-SERIAL-1",
+                "package_fingerprints": {"u0": "abc"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    report_path = tmp_path / "audit_result.json"
+    report_path.write_text(
+        json.dumps(
+            {
+                "safe_to_disable": [
+                    {
+                        "package": "com.example.bloat",
+                        "profile": "u0",
+                        "reason": "Legacy report reason",
+                        "risk": "low",
+                    }
+                ],
+                "move_to_shelter": [],
+                "manual_review": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    _run_cli(monkeypatch, ["import", str(dump_dir), str(report_path)])
+    out1 = capsys.readouterr().out
+    assert "Imported audit snapshot:" in out1
+
+    # Reimporting the exact same report is idempotent
+    _run_cli(monkeypatch, ["import", str(dump_dir), str(report_path)])
+    out2 = capsys.readouterr().out
+    assert "Already imported:" in out2
+
+    with closing(connect_read_only(resolve_db_path())) as ro:
+        devs = list_devices(ro)
+        audits = list_audits(ro)
+        assert len(devs) == 1
+        assert len(audits) == 1
+        assert audits[0].source == "import"
+
+    # Missing timezone in --captured-at fails cleanly
+    with pytest.raises(SystemExit) as exc_tz:
+        _run_cli(
+            monkeypatch,
+            [
+                "import",
+                str(dump_dir),
+                str(report_path),
+                "--captured-at",
+                "2026-06-01T12:00:00",
+            ],
+        )
+    assert exc_tz.value.code == 1
+    capsys.readouterr()
+
+    # Missing device association without dump_meta.json fails cleanly
+    (dump_dir / "dump_meta.json").unlink()
+    with pytest.raises(SystemExit) as exc_dev:
+        _run_cli(
+            monkeypatch,
+            [
+                "import",
+                str(dump_dir),
+                str(report_path),
+                "--captured-at",
+                "2026-06-01T12:00:00Z",
+            ],
+        )
+    assert exc_dev.value.code == 1
+    capsys.readouterr()
+
+
+def test_db_sync_recovery_and_recovery_index_missing_flag(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("ADB_DEBLOAT_WIZARD_DATA_DIR", str(tmp_path / "data"))
+    rec_dir = tmp_path / "audits" / "recovery"
+    rec_dir.mkdir(parents=True)
+
+    # 1) Standalone v2 hardening journal (no audit)
+    v2_path = rec_dir / "rollback_20261214_100000_tx111.json"
+    v2_path.write_text(
+        json.dumps(
+            {
+                "schema_version": 2,
+                "created_at": "2026-12-14T10:00:00+00:00",
+                "device_serial": "SER-IDX-1",
+                "entries": [
+                    {
+                        "action": "setting_put",
+                        "namespace": "global",
+                        "key": "wifi_scan_always_enabled",
+                        "previous_present": True,
+                        "previous_value": "1",
+                        "intended_value": "0",
+                        "status": "completed",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # 2) Legacy v1 journal (read-only sync must NOT create .v1.bak)
+    v1_path = rec_dir / "rollback_20261213_090000_legacy.json"
+    v1_path.write_text(
+        json.dumps(
+            {
+                "created_at": "2026-12-13T09:00:00+00:00",
+                "device_serial": "SER-IDX-1",
+                "entries": [
+                    {
+                        "action": "disable_user",
+                        "profile": "u0",
+                        "package": "com.example.old",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    _run_cli(monkeypatch, ["db", "sync-recovery", "--recovery-dir", str(rec_dir)])
+    sync_out = capsys.readouterr().out
+    assert "indexed=2" in sync_out
+    assert "missing_flagged=0" in sync_out
+    assert not recovery.legacy_v1_backup_path(v1_path).exists()
+
+    _run_cli(monkeypatch, ["db", "recovery-index"])
+    idx_out = capsys.readouterr().out
+    assert "tx111" in idx_out
+    assert "completed" in idx_out
+
+    # Delete v1 file -> resync flags missing source
+    v1_path.unlink()
+    _run_cli(monkeypatch, ["db", "sync-recovery", "--recovery-dir", str(rec_dir)])
+    resync_out = capsys.readouterr().out
+    assert "missing_flagged=1" in resync_out
+
+    _run_cli(monkeypatch, ["db", "recovery-index"])
+    idx_out2 = capsys.readouterr().out
+    assert "MISSING SOURCE" in idx_out2

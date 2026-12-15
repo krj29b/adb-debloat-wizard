@@ -83,7 +83,31 @@ SCHEMA_V1_STATEMENTS: tuple[str, ...] = (
     """,
 )
 
-MIGRATIONS: tuple[tuple[int, tuple[str, ...]], ...] = ((1, SCHEMA_V1_STATEMENTS),)
+SCHEMA_V2_STATEMENTS: tuple[str, ...] = (
+    """
+    CREATE TABLE recovery_index (
+        journal_id TEXT PRIMARY KEY NOT NULL,
+        device_id TEXT NOT NULL REFERENCES devices(device_id) ON DELETE CASCADE,
+        audit_id TEXT REFERENCES audits(audit_id) ON DELETE SET NULL,
+        source_path TEXT NOT NULL,
+        source_digest TEXT NOT NULL,
+        last_observed_status TEXT NOT NULL CHECK(last_observed_status IN
+            ('pending','completed','rolled_back','failed','conflict','uncertain','empty')),
+        entry_count INTEGER NOT NULL CHECK(entry_count >= 0),
+        source_missing INTEGER NOT NULL DEFAULT 0 CHECK(source_missing IN (0, 1)),
+        sync_time TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE INDEX recovery_index_by_device
+        ON recovery_index(device_id, sync_time DESC, journal_id DESC)
+    """,
+)
+
+MIGRATIONS: tuple[tuple[int, tuple[str, ...]], ...] = (
+    (1, SCHEMA_V1_STATEMENTS),
+    (2, SCHEMA_V2_STATEMENTS),
+)
 
 
 def get_schema_version(conn: sqlite3.Connection) -> int:

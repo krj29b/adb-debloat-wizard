@@ -1,11 +1,16 @@
 from __future__ import annotations
 
+import errno
 import json
+import os
+import random
 import subprocess
+import threading
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import pytest
 import questionary
@@ -1260,3 +1265,214 @@ def test_a303_offline_rollback_preview_distinguishes_all_entry_states_without_ad
     assert not recovery.legacy_v1_backup_path(legacy_path).exists()
     assert "CANNOT AUTO-RESTORE" in legacy_out
     assert "settings put global ble_scan_always_enabled" not in legacy_out
+
+
+def test_read_package_enabled_override_ignores_app_error_intent_action(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    dumpsys_out = (
+        "Activity Resolver Table:\n"
+        "  Non-Data Actions:\n"
+        "      android.intent.action.APP_ERROR:\n"
+        "        380e713 com.google.android.feedback/.FeedbackActivity\n"
+        "Packages:\n"
+        "  Package [com.google.android.feedback] (8abb77f):\n"
+        "    User 0: ceDataInode=123335 installed=true hidden=false enabled=0\n"
+    )
+    monkeypatch.setattr(
+        adb,
+        "run_adb_result",
+        lambda *_a, **_kw: adb.AdbCommandResult(returncode=0, stdout=dumpsys_out, stderr=""),
+    )
+    res = adb.read_package_enabled_override("adb", "DEV1", "0", "com.google.android.feedback")
+    assert res.status == "value"
+    assert res.value == "default"
+    assert adb._looks_like_adb_error("android.intent.action.APP_ERROR:") is False
+    assert adb._looks_like_adb_error("adb: error: device offline") is True
+    assert adb._looks_like_adb_error("Error: Unknown service") is True
+
+
+def test_recovery_concurrent_attempts_preserve_valid_journal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = _write_v2_record(
+        tmp_path / "rollback_concurrent.json",
+        "DEV1",
+        [
+            models.SettingRollbackEntry(
+                namespace="global",
+                key="wifi_scan_always_enabled",
+                previous_present=True,
+                previous_value="1",
+                intended_value="0",
+                status="completed",
+            )
+        ],
+    )
+    lock = threading.Lock()
+    state = {"value": "0"}
+
+    def _fake_adb(
+        _adb: str, args: list[str], serial: str | None = None, timeout: float = 10.0
+    ) -> adb.AdbCommandResult:
+        if args == ["devices"]:
+            return adb.AdbCommandResult(
+                returncode=0, stdout="List of devices attached\nDEV1\tdevice\n", stderr=""
+            )
+        if args[:3] == ["shell", "settings", "get"]:
+            with lock:
+                return adb.AdbCommandResult(returncode=0, stdout=f"{state['value']}\n", stderr="")
+        if args[:3] == ["shell", "settings", "put"]:
+            with lock:
+                state["value"] = args[5]
+            return adb.AdbCommandResult(returncode=0, stdout="", stderr="")
+        return adb.AdbCommandResult(returncode=1, stdout="", stderr="unexpected")
+
+    monkeypatch.setattr(adb, "run_adb_result", _fake_adb)
+
+    def _run_once() -> recovery.RollbackSummary | None:
+        rec = recovery.load_recovery_record(path)
+        try:
+            return recovery.execute_rollback_record("adb", rec, path)
+        except PermissionError:
+            # Windows os.replace can raise WinError 5 under concurrent replace on the same target.
+            return None
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f1 = pool.submit(_run_once)
+        f2 = pool.submit(_run_once)
+        results = [r for r in (f1.result(), f2.result()) if r is not None]
+
+    assert results
+    assert all(r.is_complete for r in results)
+    reloaded = recovery.load_recovery_record(path)
+    final_summary = recovery.execute_rollback_record("adb", reloaded, path)
+    assert final_summary.is_complete
+    assert state["value"] == "1"
+    assert recovery.load_recovery_record(path).entries[0].status == "rolled_back"
+
+
+def test_recovery_storage_exhaustion_preserves_original_journal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = _write_v2_record(
+        tmp_path / "rollback_enospc.json",
+        "DEV1",
+        [
+            models.SettingRollbackEntry(
+                namespace="global",
+                key="wifi_scan_always_enabled",
+                previous_present=True,
+                previous_value="1",
+                intended_value="0",
+                status="completed",
+            )
+        ],
+    )
+    original_bytes = path.read_bytes()
+
+    def _fake_adb(
+        _adb: str, args: list[str], serial: str | None = None, timeout: float = 10.0
+    ) -> adb.AdbCommandResult:
+        if args == ["devices"]:
+            return adb.AdbCommandResult(
+                returncode=0, stdout="List of devices attached\nDEV1\tdevice\n", stderr=""
+            )
+        if args[:3] == ["shell", "settings", "get"]:
+            return adb.AdbCommandResult(returncode=0, stdout="0\n", stderr="")
+        if args[:3] == ["shell", "settings", "put"]:
+            return adb.AdbCommandResult(returncode=0, stdout="", stderr="")
+        return adb.AdbCommandResult(returncode=1, stdout="", stderr="unexpected")
+
+    monkeypatch.setattr(adb, "run_adb_result", _fake_adb)
+    monkeypatch.setattr(
+        os,
+        "replace",
+        lambda *_a, **_kw: (_ for _ in ()).throw(OSError(errno.ENOSPC, "No space left on device")),
+    )
+
+    rec = recovery.load_recovery_record(path)
+    with pytest.raises(OSError, match="No space left on device"):
+        recovery.execute_rollback_record("adb", rec, path)
+
+    assert path.read_bytes() == original_bytes
+    assert recovery.load_recovery_record(path).entries[0].status == "completed"
+
+
+def test_recovery_randomized_journal_transitions_never_corrupt_or_regress(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rng = random.Random(20261215)
+    statuses: tuple[
+        Literal["completed", "pending", "uncertain", "rolled_back", "failed", "conflict"], ...
+    ] = (
+        "completed",
+        "pending",
+        "uncertain",
+        "rolled_back",
+        "failed",
+        "conflict",
+    )
+    live_modes = ("previous", "intended", "third", "unknown")
+
+    for idx in range(30):
+        init_status = rng.choice(statuses)
+        live_mode = rng.choice(live_modes)
+        write_ok = rng.choice((True, False))
+        path = _write_v2_record(
+            tmp_path / f"rollback_rand_{idx}.json",
+            "DEV1",
+            [
+                models.SettingRollbackEntry(
+                    namespace="global",
+                    key="wifi_scan_always_enabled",
+                    previous_present=True,
+                    previous_value="1",
+                    intended_value="0",
+                    status=init_status,
+                )
+            ],
+        )
+        live_val = {"previous": "1", "intended": "0", "third": "2", "unknown": ""}[live_mode]
+        writes: list[str] = []
+
+        def _fake_adb(
+            _adb: str,
+            args: list[str],
+            serial: str | None = None,
+            timeout: float = 10.0,
+            *,
+            _live_mode: str = live_mode,
+            _live_val: str = live_val,
+            _write_ok: bool = write_ok,
+            _writes: list[str] = writes,
+        ) -> adb.AdbCommandResult:
+            if args == ["devices"]:
+                return adb.AdbCommandResult(
+                    returncode=0, stdout="List of devices attached\nDEV1\tdevice\n", stderr=""
+                )
+            if args[:3] == ["shell", "settings", "get"]:
+                if _live_mode == "unknown":
+                    return adb.AdbCommandResult(returncode=1, stdout="", stderr="Error: failed")
+                return adb.AdbCommandResult(returncode=0, stdout=f"{_live_val}\n", stderr="")
+            if args[:3] == ["shell", "settings", "put"]:
+                _writes.append(args[5])
+                return adb.AdbCommandResult(
+                    returncode=0 if _write_ok else 1, stdout="", stderr="" if _write_ok else "fail"
+                )
+            return adb.AdbCommandResult(returncode=1, stdout="", stderr="unexpected")
+
+        monkeypatch.setattr(adb, "run_adb_result", _fake_adb)
+        rec = recovery.load_recovery_record(path)
+        summary = recovery.execute_rollback_record("adb", rec, path)
+        reloaded = recovery.load_recovery_record(path)
+        final_status = reloaded.entries[0].status
+
+        assert final_status in statuses
+        if init_status in ("rolled_back", "failed"):
+            assert writes == []
+            assert final_status == init_status
+        if live_mode == "third" and init_status in ("completed", "conflict", "uncertain"):
+            assert writes == []
+        if final_status in ("conflict", "uncertain"):
+            assert not summary.is_complete

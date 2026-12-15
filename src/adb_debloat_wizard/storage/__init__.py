@@ -31,6 +31,8 @@ from adb_debloat_wizard.storage.history import (
     PrunePreview,
     PruneResult,
     PruneSelectionChangedError,
+    RecoveryIndexEntry,
+    RecoverySyncResult,
     SaveSnapshotResult,
     compute_prune_selection_digest,
     execute_prune,
@@ -38,10 +40,12 @@ from adb_debloat_wizard.storage.history import (
     get_latest_two_audits,
     list_audits,
     list_devices,
+    list_recovery_index,
     preview_prune,
     resolve_audit_id,
     resolve_device_id,
     save_audit_snapshot,
+    sync_recovery_index,
 )
 from adb_debloat_wizard.storage.identity import (
     KEY_BYTES,
@@ -54,6 +58,7 @@ from adb_debloat_wizard.storage.identity import (
 from adb_debloat_wizard.storage.migrations import (
     MIGRATIONS,
     SCHEMA_V1_STATEMENTS,
+    SCHEMA_V2_STATEMENTS,
     ensure_schema,
     get_schema_version,
 )
@@ -64,6 +69,7 @@ __all__ = [
     "KEY_BYTES",
     "MIGRATIONS",
     "SCHEMA_V1_STATEMENTS",
+    "SCHEMA_V2_STATEMENTS",
     "SERIAL_HMAC_DOMAIN_V1",
     "AmbiguousIdError",
     "BackupExistsError",
@@ -75,6 +81,8 @@ __all__ = [
     "PruneResult",
     "PruneSelectionChangedError",
     "RecordNotFoundError",
+    "RecoveryIndexEntry",
+    "RecoverySyncResult",
     "SaveSnapshotResult",
     "SchemaVersionError",
     "StorageError",
@@ -93,6 +101,7 @@ __all__ = [
     "get_schema_version",
     "list_audits",
     "list_devices",
+    "list_recovery_index",
     "load_installation_key_readonly",
     "load_or_create_installation_key",
     "preview_prune",
@@ -105,5 +114,6 @@ __all__ = [
     "restrict_db_sidecars",
     "restrict_file_permissions",
     "save_audit_snapshot",
+    "sync_recovery_index",
     "transaction",
 ]

@@ -53,7 +53,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 FIXTURES_DIR = Path(__file__).resolve().parent / "fixtures"
 
 BASELINE_APP_VERSION = "0.1.0"
-BASELINE_SQLITE_SCHEMA_VERSION = 1
+BASELINE_SQLITE_SCHEMA_VERSION = 2
 BASELINE_RECOVERY_SCHEMA_VERSION = 2
 
 
@@ -111,7 +111,6 @@ def test_version_and_schema_baseline_independence(tmp_path: Path) -> None:
 
     assert CURRENT_SCHEMA_VERSION == BASELINE_SQLITE_SCHEMA_VERSION
     assert RECOVERY_SCHEMA_VERSION == BASELINE_RECOVERY_SCHEMA_VERSION
-    assert CURRENT_SCHEMA_VERSION != RECOVERY_SCHEMA_VERSION
 
 
 def test_fresh_concurrent_init_isolation_and_backup_restore(
@@ -205,31 +204,30 @@ def test_v1_fixture_compatibility_upgrade_and_failed_migration_recovery(tmp_path
         assert any(chg.package == "com.example.telemetry" for chg in diff_res.state_changes)
         assert any(chg.package == "com.example.keep" for chg in diff_res.version_changes)
 
-    # Simulated in-place v1 -> v2 upgrade preserves counts, device matching, and diff
+    # Real in-place v1 -> v2 upgrade preserves counts, device matching, and diff
     upgrade_db = tmp_path / "upgrade" / "history.sqlite3"
     _load_sql_fixture(upgrade_db, FIXTURES_DIR / "storage_schema_v1.sql")
-    v2_migrations = (
-        *MIGRATIONS,
-        (2, ("ALTER TABLE devices ADD COLUMN notes TEXT;",)),
-    )
     conn, _ = connect_read_write(upgrade_db)
     with closing(conn):
-        assert (
-            ensure_schema(conn, db_path=upgrade_db, migrations=v2_migrations, target_version=2) == 2
-        )
+        assert ensure_schema(conn, db_path=upgrade_db) == 2
         assert len(list_devices(conn)) == 1
         assert len(list_audits(conn)) == 2
         snap = get_audit_snapshot(conn, "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa2")
         assert snap.snapshot.wizard_version == BASELINE_APP_VERSION
+        tables = {
+            r[0]
+            for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+        }
+        assert "recovery_index" in tables
     assert list(upgrade_db.parent.glob("history.sqlite3.pre_v2_*.bak"))
 
-    # Failed v1 -> v2 migration leaves original DB usable at version 1
+    # Failed v1 -> v3 migration leaves original DB usable at version 1
     fail_db = tmp_path / "fail_mig" / "history.sqlite3"
     _load_sql_fixture(fail_db, FIXTURES_DIR / "storage_schema_v1.sql")
     broken_migrations = (
         *MIGRATIONS,
         (
-            2,
+            3,
             (
                 "ALTER TABLE devices ADD COLUMN temp_col TEXT;",
                 "INVALID SQL STATEMENT SHOULD ROLL BACK;",
@@ -240,11 +238,11 @@ def test_v1_fixture_compatibility_upgrade_and_failed_migration_recovery(tmp_path
     with closing(fail_conn):
         with pytest.raises(StorageError):
             ensure_schema(
-                fail_conn, db_path=fail_db, migrations=broken_migrations, target_version=2
+                fail_conn, db_path=fail_db, migrations=broken_migrations, target_version=3
             )
         assert get_schema_version(fail_conn) == 1
         assert len(list_audits(fail_conn)) == 2
-    assert list(fail_db.parent.glob("history.sqlite3.pre_v2_*.bak"))
+    assert list(fail_db.parent.glob("history.sqlite3.pre_v3_*.bak"))
 
 
 def _mock_list_packages(args: list[str], pkg_disabled: dict[str, bool]) -> str:

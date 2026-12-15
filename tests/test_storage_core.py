@@ -333,13 +333,14 @@ def test_failed_migration_rolls_back_and_creates_pre_upgrade_backup(tmp_path: Pa
 
         bad_migrations = (
             (1, ()),
-            (2, ("ALTER TABLE devices ADD COLUMN extra_col TEXT", "INVALID SQL SYNTAX")),
+            (2, ()),
+            (3, ("ALTER TABLE devices ADD COLUMN extra_col TEXT", "INVALID SQL SYNTAX")),
         )
         with pytest.raises(StorageError):
-            ensure_schema(conn, db_path=db_path, migrations=bad_migrations, target_version=2)
-        assert get_schema_version(conn) == 1
+            ensure_schema(conn, db_path=db_path, migrations=bad_migrations, target_version=3)
+        assert get_schema_version(conn) == 2
 
-    baks = list(tmp_path.glob("upgrade.sqlite3.pre_v2_*.bak"))
+    baks = list(tmp_path.glob("upgrade.sqlite3.pre_v3_*.bak"))
     assert len(baks) == 1
     bak_report = check_database(baks[0])
     assert bak_report.ok

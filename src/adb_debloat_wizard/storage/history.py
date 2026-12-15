@@ -7,7 +7,10 @@ import json
 import sqlite3
 from collections.abc import Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Literal, cast
+
+from pydantic import ValidationError
 
 from adb_debloat_wizard.history import (
     AuditSnapshot,
@@ -21,14 +24,17 @@ from adb_debloat_wizard.history import (
     ProfileCoverage,
     ProfileSnapshot,
     StoredAuditSnapshot,
+    format_utc_timestamp,
 )
+from adb_debloat_wizard.models import RollbackRecord
+from adb_debloat_wizard.recovery import migrate_legacy_rollback_dict
 from adb_debloat_wizard.storage.database import (
     AmbiguousIdError,
     RecordNotFoundError,
     StorageError,
     transaction,
 )
-from adb_debloat_wizard.storage.identity import resolve_or_create_device
+from adb_debloat_wizard.storage.identity import compute_serial_hmac, resolve_or_create_device
 
 
 @dataclass(frozen=True, slots=True)
@@ -141,33 +147,46 @@ def save_audit_snapshot(
     conn: sqlite3.Connection,
     snapshot: AuditSnapshot,
     *,
-    serial_hmac: bytes,
+    serial_hmac: bytes | None = None,
+    device_id: str | None = None,
     alias: str | None = None,
 ) -> SaveSnapshotResult:
     """Persist a complete validated AuditSnapshot atomically in one transaction."""
+    if serial_hmac is None and device_id is None:
+        raise ValueError("Either serial_hmac or device_id must be provided.")
     with transaction(conn):
-        device_id, device_created = resolve_or_create_device(
-            conn,
-            serial_hmac,
-            created_at=snapshot.recorded_at,
-            alias=alias,
-        )
+        if device_id is not None:
+            row = conn.execute(
+                "SELECT device_id FROM devices WHERE device_id = ?", (device_id,)
+            ).fetchone()
+            if row is None:
+                raise RecordNotFoundError(f"Unknown device_id: {device_id}")
+            resolved_device_id = str(row["device_id"])
+            device_created = False
+        else:
+            assert serial_hmac is not None
+            resolved_device_id, device_created = resolve_or_create_device(
+                conn,
+                serial_hmac,
+                created_at=snapshot.recorded_at,
+                alias=alias,
+            )
         if snapshot.source == "import" and snapshot.import_digest is not None:
             existing = conn.execute(
                 "SELECT audit_id FROM audits WHERE device_id = ? AND import_digest = ?",
-                (device_id, snapshot.import_digest),
+                (resolved_device_id, snapshot.import_digest),
             ).fetchone()
             if existing is not None:
                 return SaveSnapshotResult(
                     audit_id=str(existing["audit_id"]),
-                    device_id=device_id,
+                    device_id=resolved_device_id,
                     device_created=False,
                     already_imported=True,
                 )
-        _insert_snapshot_rows(conn, device_id, snapshot)
+        _insert_snapshot_rows(conn, resolved_device_id, snapshot)
     return SaveSnapshotResult(
         audit_id=snapshot.audit_id,
-        device_id=device_id,
+        device_id=resolved_device_id,
         device_created=device_created,
         already_imported=False,
     )
@@ -625,3 +644,182 @@ def execute_prune(
             deleted_devices=0,
             deleted_audits=deleted_audits,
         )
+
+
+@dataclass(frozen=True, slots=True)
+class RecoveryIndexEntry:
+    journal_id: str
+    device_id: str
+    audit_id: str | None
+    source_path: str
+    source_digest: str
+    last_observed_status: str
+    entry_count: int
+    source_missing: bool
+    sync_time: str
+
+
+@dataclass(frozen=True, slots=True)
+class RecoverySyncResult:
+    indexed: int
+    missing_flagged: int
+    skipped_invalid: int
+
+
+def _parse_recovery_journal_readonly(path: Path) -> tuple[RollbackRecord, str] | None:
+    try:
+        raw_bytes = path.read_bytes()
+        data = json.loads(raw_bytes.decode("utf-8"))
+        if not isinstance(data, dict):
+            return None
+        if data.get("schema_version") == 2:
+            record = RollbackRecord.model_validate(data)
+        else:
+            migrated = migrate_legacy_rollback_dict(data)
+            record = RollbackRecord.model_validate(migrated)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValidationError, ValueError):
+        return None
+    digest = hashlib.sha256(raw_bytes).hexdigest()
+    return record, digest
+
+
+def _summarize_journal_status(record: RollbackRecord) -> str:
+    statuses = {entry.status for entry in record.entries}
+    if not statuses:
+        return "empty"
+    for candidate in ("conflict", "uncertain", "pending", "failed"):
+        if candidate in statuses:
+            return candidate
+    if statuses == {"rolled_back"}:
+        return "rolled_back"
+    return "completed"
+
+
+def _upsert_recovery_entry(
+    conn: sqlite3.Connection,
+    *,
+    path: Path,
+    record: RollbackRecord,
+    source_digest: str,
+    key: bytes,
+    sync_time: str,
+    audit_id: str | None,
+) -> None:
+    serial_hmac = compute_serial_hmac(record.device_serial, key)
+    device_id, _ = resolve_or_create_device(conn, serial_hmac, created_at=sync_time)
+    resolved_path = str(path.resolve())
+    journal_id = path.stem
+    status = _summarize_journal_status(record)
+    conn.execute(
+        """
+        INSERT INTO recovery_index(
+            journal_id, device_id, audit_id, source_path, source_digest,
+            last_observed_status, entry_count, source_missing, sync_time
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)
+        ON CONFLICT(journal_id) DO UPDATE SET
+            device_id = excluded.device_id,
+            audit_id = COALESCE(excluded.audit_id, recovery_index.audit_id),
+            source_path = excluded.source_path,
+            source_digest = excluded.source_digest,
+            last_observed_status = excluded.last_observed_status,
+            entry_count = excluded.entry_count,
+            source_missing = 0,
+            sync_time = excluded.sync_time
+        """,
+        (
+            journal_id,
+            device_id,
+            audit_id,
+            resolved_path,
+            source_digest,
+            status,
+            len(record.entries),
+            sync_time,
+        ),
+    )
+
+
+def sync_recovery_index(
+    conn: sqlite3.Connection,
+    recovery_dir: Path,
+    *,
+    key: bytes,
+    audit_id: str | None = None,
+) -> RecoverySyncResult:
+    """Rebuild/refresh recovery_index from validated rollback_*.json files without touching JSON files."""
+    sync_time = format_utc_timestamp()
+    files = sorted(recovery_dir.glob("rollback_*.json")) if recovery_dir.is_dir() else []
+    parsed_entries: list[tuple[Path, RollbackRecord, str]] = []
+    skipped_invalid = 0
+    for path in files:
+        if not path.is_file():
+            continue
+        parsed = _parse_recovery_journal_readonly(path)
+        if parsed is None:
+            skipped_invalid += 1
+            continue
+        parsed_entries.append((path, parsed[0], parsed[1]))
+
+    with transaction(conn):
+        for path, record, source_digest in parsed_entries:
+            _upsert_recovery_entry(
+                conn,
+                path=path,
+                record=record,
+                source_digest=source_digest,
+                key=key,
+                sync_time=sync_time,
+                audit_id=audit_id,
+            )
+        rows = conn.execute("SELECT journal_id, source_path FROM recovery_index").fetchall()
+        missing_ids = [
+            str(row["journal_id"]) for row in rows if not Path(str(row["source_path"])).exists()
+        ]
+        if missing_ids:
+            placeholders = ",".join("?" for _ in missing_ids)
+            conn.execute(
+                f"UPDATE recovery_index SET source_missing = 1, sync_time = ? "
+                f"WHERE journal_id IN ({placeholders})",
+                [sync_time, *missing_ids],
+            )
+    return RecoverySyncResult(
+        indexed=len(parsed_entries),
+        missing_flagged=len(missing_ids),
+        skipped_invalid=skipped_invalid,
+    )
+
+
+def list_recovery_index(
+    conn: sqlite3.Connection,
+    *,
+    device_id: str | None = None,
+    limit: int = 50,
+) -> list[RecoveryIndexEntry]:
+    """List indexed recovery transaction summaries, flagging missing source files."""
+    sql = (
+        "SELECT journal_id, device_id, audit_id, source_path, source_digest, "
+        "last_observed_status, entry_count, source_missing, sync_time FROM recovery_index"
+    )
+    params: list[object] = []
+    if device_id is not None:
+        resolved = resolve_device_id(conn, device_id)
+        sql += " WHERE device_id = ?"
+        params.append(resolved)
+    sql += " ORDER BY sync_time DESC, journal_id DESC LIMIT ?"
+    params.append(limit)
+    rows = conn.execute(sql, params).fetchall()
+    return [
+        RecoveryIndexEntry(
+            journal_id=str(row["journal_id"]),
+            device_id=str(row["device_id"]),
+            audit_id=_opt_str(row["audit_id"]),
+            source_path=str(row["source_path"]),
+            source_digest=str(row["source_digest"]),
+            last_observed_status=str(row["last_observed_status"]),
+            entry_count=int(row["entry_count"]),
+            source_missing=bool(row["source_missing"])
+            or not Path(str(row["source_path"])).exists(),
+            sync_time=str(row["sync_time"]),
+        )
+        for row in rows
+    ]

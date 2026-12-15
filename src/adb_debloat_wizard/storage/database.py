@@ -14,7 +14,7 @@ from pathlib import Path
 from uuid import uuid4
 
 DEFAULT_BUSY_TIMEOUT_MS = 5000
-CURRENT_SCHEMA_VERSION = 1
+CURRENT_SCHEMA_VERSION = 2
 DB_FILENAME = "history.sqlite3"
 KEY_FILENAME = "installation.key"
 DATA_DIR_ENV = "ADB_DEBLOAT_WIZARD_DATA_DIR"

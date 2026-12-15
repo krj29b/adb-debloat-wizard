@@ -35,6 +35,7 @@ from adb_debloat_wizard.agent import (
 from adb_debloat_wizard.config import ConfigNotFoundError, load_wrapper_config
 from adb_debloat_wizard.diff import DiffDeviceMismatchError, diff_snapshots
 from adb_debloat_wizard.history import (
+    AuditSnapshot,
     build_audit_snapshot,
     compute_prompt_template_hash,
     parse_prune_cutoff,
@@ -43,6 +44,7 @@ from adb_debloat_wizard.i18n import console, detect_initial_language, set_langua
 from adb_debloat_wizard.models import (
     ApiAgentConfig,
     AuditReport,
+    DumpMetadata,
     PackageFinding,
     RollbackEntry,
     SafePackageFinding,
@@ -75,6 +77,7 @@ from adb_debloat_wizard.presentation import (
     print_planned_restrict,
     print_provider_preview,
     print_prune_preview,
+    print_recovery_index_table,
     print_report_tables,
     print_restrict_results,
     print_rollback_dry_run,
@@ -98,6 +101,7 @@ from adb_debloat_wizard.storage import (
     PrunePreview,
     PruneResult,
     PruneSelectionChangedError,
+    SaveSnapshotResult,
     SchemaVersionError,
     StorageError,
     backup_database,
@@ -111,12 +115,15 @@ from adb_debloat_wizard.storage import (
     get_latest_two_audits,
     list_audits,
     list_devices,
+    list_recovery_index,
     load_installation_key_readonly,
     load_or_create_installation_key,
     preview_prune,
     resolve_db_path,
+    resolve_device_id,
     resolve_key_path,
     save_audit_snapshot,
+    sync_recovery_index,
 )
 
 __all__ = ["is_potentially_critical", "main", "parse_args", "render_markdown"]
@@ -445,6 +452,18 @@ def _add_history_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser
     p_diff.add_argument("--last", action="store_true", help=t("cli.diff_last_help"))
     p_diff.add_argument("audit_ids", nargs="*", help=t("cli.diff_audits_help"))
 
+    p_imp = sub.add_parser("import", help=t("cli.import_help"))
+    p_imp.add_argument("--lang", type=str, default=argparse.SUPPRESS, help=t("cli.lang_help"))
+    p_imp.add_argument("--db", type=Path, default=None, help=t("cli.db_help"))
+    p_imp.add_argument("audit_dir", type=Path, help=t("cli.import_audit_dir_help"))
+    p_imp.add_argument("report_json", type=Path, help=t("cli.import_report_help"))
+    imp_dev = p_imp.add_mutually_exclusive_group()
+    imp_dev.add_argument("--device", type=str, default=None, help=t("cli.device_id_help"))
+    imp_dev.add_argument("--serial", type=str, default=None, help=t("cli.import_serial_help"))
+    p_imp.add_argument(
+        "--captured-at", type=str, default=None, help=t("cli.import_captured_at_help")
+    )
+
 
 def _add_db_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     p_db = sub.add_parser("db", help=t("cli.db_cmd_help"))
@@ -469,6 +488,22 @@ def _add_db_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> 
         "--delete-device", action="store_true", help=t("cli.db_prune_delete_device_help")
     )
     p_prune.add_argument("--dry-run", action="store_true", help=t("cli.db_prune_dry_run_help"))
+
+    p_sync = db_sub.add_parser("sync-recovery", help=t("cli.db_sync_recovery_help"))
+    p_sync.add_argument("--lang", type=str, default=argparse.SUPPRESS, help=t("cli.lang_help"))
+    p_sync.add_argument("--db", type=Path, default=None, help=t("cli.db_help"))
+    p_sync.add_argument(
+        "--recovery-dir",
+        type=Path,
+        default=DEFAULT_RECOVERY_DIR,
+        help=t("cli.db_recovery_dir_help"),
+    )
+
+    p_ridx = db_sub.add_parser("recovery-index", help=t("cli.db_recovery_index_help"))
+    p_ridx.add_argument("--lang", type=str, default=argparse.SUPPRESS, help=t("cli.lang_help"))
+    p_ridx.add_argument("--db", type=Path, default=None, help=t("cli.db_help"))
+    p_ridx.add_argument("--device", type=str, default=None, help=t("cli.device_id_help"))
+    p_ridx.add_argument("--limit", type=int, default=50, help=t("cli.limit_help"))
 
 
 def parse_args() -> argparse.Namespace:
@@ -927,11 +962,116 @@ def _run_db_prune(args: argparse.Namespace) -> None:
     console.print(t("db.prune_survivors_notice"))
 
 
+def _resolve_import_serial(audit_dir: Path, serial_arg: str | None) -> str | None:
+    if serial_arg:
+        return serial_arg
+    meta_path = audit_dir / "dump_meta.json"
+    if meta_path.is_file():
+        meta = DumpMetadata.model_validate_json(meta_path.read_text(encoding="utf-8"))
+        return meta.device_serial
+    return None
+
+
+def _load_validated_import_snapshot(args: argparse.Namespace) -> AuditSnapshot:
+    if not args.audit_dir.is_dir() or not args.report_json.is_file():
+        console.print(t("history.import_missing_files"))
+        sys.exit(EXIT_ERROR)
+    try:
+        report = AuditReport.model_validate_json(
+            args.report_json.read_text(encoding="utf-8"),
+            context={"audit_dir": args.audit_dir},
+        )
+        return build_audit_snapshot(
+            args.audit_dir,
+            report,
+            source="import",
+            captured_at=args.captured_at,
+        )
+    except (OSError, ValueError) as exc:
+        console.print(t("history.import_invalid", error=exc))
+        sys.exit(EXIT_ERROR)
+
+
+def _save_imported_snapshot(
+    args: argparse.Namespace, snapshot: AuditSnapshot
+) -> SaveSnapshotResult:
+    db_path = resolve_db_path(args.db)
+    key_path = resolve_key_path(data_dir=db_path.parent if args.db is not None else None)
+    serial = _resolve_import_serial(args.audit_dir, args.serial) if not args.device else None
+    if not args.device and not serial:
+        console.print(t("history.import_missing_device"))
+        sys.exit(EXIT_ERROR)
+    if not args.device:
+        assert serial is not None
+        key = load_or_create_installation_key(key_path, db_path=db_path)
+        serial_hmac: bytes | None = compute_serial_hmac(serial, key)
+    else:
+        serial_hmac = None
+    conn, _ = connect_read_write(db_path)
+    with closing(conn):
+        ensure_schema(conn, db_path=db_path)
+        if args.device:
+            return save_audit_snapshot(
+                conn, snapshot, device_id=resolve_device_id(conn, args.device)
+            )
+        return save_audit_snapshot(conn, snapshot, serial_hmac=serial_hmac)
+
+
+def _run_import_command(args: argparse.Namespace) -> None:
+    snapshot = _load_validated_import_snapshot(args)
+    try:
+        result = _save_imported_snapshot(args, snapshot)
+    except (StorageError, sqlite3.Error, OSError, ValueError) as exc:
+        console.print(t("history.db_error", error=exc))
+        sys.exit(EXIT_ERROR)
+
+    msg_key = "history.import_duplicate" if result.already_imported else "history.import_saved"
+    console.print(t(msg_key, audit_id=result.audit_id, device_id=result.device_id))
+
+
+def _run_db_sync_recovery(args: argparse.Namespace) -> None:
+    db_path = resolve_db_path(args.db)
+    key_path = resolve_key_path(data_dir=db_path.parent if args.db is not None else None)
+    try:
+        key = load_or_create_installation_key(key_path, db_path=db_path)
+        conn, _ = connect_read_write(db_path)
+        with closing(conn):
+            ensure_schema(conn, db_path=db_path)
+            res = sync_recovery_index(conn, args.recovery_dir, key=key)
+    except (StorageError, sqlite3.Error, OSError) as exc:
+        console.print(t("history.db_error", error=exc))
+        sys.exit(EXIT_ERROR)
+    console.print(
+        t(
+            "db.recovery_synced",
+            indexed=res.indexed,
+            missing=res.missing_flagged,
+            skipped=res.skipped_invalid,
+        )
+    )
+
+
+def _run_db_recovery_index(args: argparse.Namespace) -> None:
+    db_path = resolve_db_path(args.db)
+    if not db_path.exists():
+        console.print(t("history.db_not_found", path=db_path))
+        sys.exit(EXIT_ERROR)
+    try:
+        with closing(_open_readonly_checked(args.db)) as conn:
+            entries = list_recovery_index(conn, device_id=args.device, limit=args.limit)
+    except (StorageError, sqlite3.Error, OSError) as exc:
+        console.print(t("history.db_error", error=exc))
+        sys.exit(EXIT_ERROR)
+    print_recovery_index_table(entries)
+
+
 def _run_db_command(args: argparse.Namespace) -> None:
     handlers = {
         "check": _run_db_check,
         "backup": _run_db_backup,
         "prune": _run_db_prune,
+        "sync-recovery": _run_db_sync_recovery,
+        "recovery-index": _run_db_recovery_index,
     }
     handlers[args.db_command](args)
 
@@ -957,6 +1097,7 @@ def main() -> None:
         "history": _run_history_command,
         "show": _run_show_command,
         "diff": _run_diff_command,
+        "import": _run_import_command,
         "db": _run_db_command,
     }
     history_handlers[args.command](args)

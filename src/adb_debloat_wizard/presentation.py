@@ -29,7 +29,7 @@ from adb_debloat_wizard.operations import (
 )
 from adb_debloat_wizard.recovery import RollbackOutcome, RollbackSummary, summarize_record_actions
 from adb_debloat_wizard.storage.database import DatabaseCheckReport
-from adb_debloat_wizard.storage.history import PrunePreview
+from adb_debloat_wizard.storage.history import PrunePreview, RecoveryIndexEntry
 
 
 def render_markdown(report: AuditReport) -> str:
@@ -639,3 +639,36 @@ def print_prune_preview(preview: PrunePreview, *, cutoff: str | None, dry_run: b
             findings=preview.finding_count,
         )
     )
+
+
+def print_recovery_index_table(entries: Sequence[RecoveryIndexEntry]) -> None:
+    if not entries:
+        console.print(t("db.recovery_index_empty"))
+        return
+    table = Table(title=t("db.recovery_index_title"))
+    table.add_column(t("db.col_journal_id"), overflow="fold")
+    table.add_column(t("db.col_device"), no_wrap=True)
+    table.add_column(t("db.col_audit"), no_wrap=True)
+    table.add_column(t("db.col_status"), overflow="fold")
+    table.add_column(t("db.col_entries"), justify="right", no_wrap=True)
+    table.add_column(t("db.col_sync_time"), no_wrap=True)
+    for entry in entries:
+        status_label = (
+            f"{entry.last_observed_status} [{t('db.missing_source_tag')}]"
+            if entry.source_missing
+            else entry.last_observed_status
+        )
+        table.add_row(
+            entry.journal_id.removeprefix("rollback_"),
+            entry.device_id[:8],
+            entry.audit_id[:8] if entry.audit_id else "-",
+            status_label,
+            str(entry.entry_count),
+            entry.sync_time[:16],
+        )
+    console.print(table)
+    for entry in entries:
+        if entry.source_missing:
+            console.print(
+                f"[yellow]{t('db.missing_source_tag')}:[/yellow] {entry.journal_id} ({entry.source_path})"
+            )

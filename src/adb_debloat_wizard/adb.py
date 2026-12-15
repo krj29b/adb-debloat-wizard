@@ -39,13 +39,12 @@ ADB_TIMEOUT_DUMP = 60.0
 _ERROR_MARKERS = (
     "securityexception",
     "permission denial",
-    "error:",
-    "exception:",
     "unknown command",
     "invalid namespace",
     "cmd: can't find service",
     "failure [",
 )
+_WORD_ERROR_RE = re.compile(r"(?:^|\s)(?:error|exception):")
 
 VALID_APPOP_MODES: frozenset[str] = frozenset({"allow", "ignore", "deny", "default", "foreground"})
 
@@ -106,7 +105,7 @@ def _coerce_output(raw: str | bytes | None) -> str:
 
 def _looks_like_adb_error(text: str) -> bool:
     low = text.strip().lower()
-    return any(marker in low for marker in _ERROR_MARKERS)
+    return any(marker in low for marker in _ERROR_MARKERS) or bool(_WORD_ERROR_RE.search(low))
 
 
 def find_adb() -> str:
@@ -668,9 +667,12 @@ def read_package_enabled_override(
     failure = _adb_read_failure(res, "Empty output from dumpsys package")
     if failure is not None:
         return ReadState(status="unknown", error=failure)
+    parsed = _parse_package_enabled_override(res.stdout, package, uid)
+    if parsed.status != "unknown":
+        return parsed
     if _looks_like_adb_error(res.stdout):
         return ReadState(status="unknown", error=res.stdout.strip())
-    return _parse_package_enabled_override(res.stdout, package, uid)
+    return parsed
 
 
 def build_rollback_adb_args(entry: RollbackEntry) -> list[str]:
