@@ -323,6 +323,7 @@ def test_error_db_states_and_rollback_independence(
     i18n.set_language("en")
     data_dir = tmp_path / "data"
     monkeypatch.setenv("ADB_DEBLOAT_WIZARD_DATA_DIR", str(data_dir))
+    monkeypatch.delenv("ADB_DEBLOAT_WIZARD_KEY_PATH", raising=False)
     db_path = resolve_db_path()
     key_path = resolve_key_path()
 

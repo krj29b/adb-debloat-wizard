@@ -260,6 +260,7 @@ def test_offline_history_commands_diff_backup_and_prune(
     i18n.set_language("en")
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("ADB_DEBLOAT_WIZARD_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.delenv("ADB_DEBLOAT_WIZARD_KEY_PATH", raising=False)
     # Ensure adb is NOT required
     monkeypatch.setattr(
         adb, "find_adb", lambda: (_ for _ in ()).throw(AssertionError("adb called"))

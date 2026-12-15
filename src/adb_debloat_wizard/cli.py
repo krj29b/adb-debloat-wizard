@@ -5,7 +5,7 @@ from __future__ import annotations
 import argparse
 import sqlite3
 import sys
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
@@ -21,6 +21,7 @@ from adb_debloat_wizard.adb import (
     HARDENING_OPTIONS,
     DeviceTargetError,
     HardeningOption,
+    allocate_audit_dir,
     dump_android_state,
     find_adb,
     require_adb_device,
@@ -28,8 +29,9 @@ from adb_debloat_wizard.adb import (
 )
 from adb_debloat_wizard.agent import (
     AUDIT_CATEGORIES,
-    describe_audit_bundle,
+    FrozenAuditBundle,
     describe_provider,
+    freeze_audit_bundle,
     run_agent_with_retry,
 )
 from adb_debloat_wizard.config import ConfigNotFoundError, load_wrapper_config
@@ -47,6 +49,7 @@ from adb_debloat_wizard.models import (
     DumpMetadata,
     PackageFinding,
     RollbackEntry,
+    RollbackRecord,
     SafePackageFinding,
     WrapperConfig,
 )
@@ -61,6 +64,7 @@ from adb_debloat_wizard.operations import (
 )
 from adb_debloat_wizard.planner import (
     build_action_plan,
+    check_package_policy_block,
     is_potentially_critical,
     verify_imported_dump_for_writes,
 )
@@ -90,6 +94,9 @@ from adb_debloat_wizard.recovery import (
     DEFAULT_RECOVERY_DIR,
     EXIT_ERROR,
     EXIT_OK,
+    RecoveryLockError,
+    RollbackSummary,
+    StaleRecoveryRecordError,
     discover_latest_recovery_file,
     execute_rollback_record,
     load_recovery_record,
@@ -246,21 +253,40 @@ def execute_disable(
 def select_packages_to_restrict(
     report: AuditReport,
     eligible_items: Sequence[PackageFinding] | None = None,
+    skipped_items: Sequence[tuple[PackageFinding, str]] = (),
 ) -> list[PackageFinding]:
-    candidates = list(report.move_to_shelter if eligible_items is None else eligible_items)
-    if not candidates:
+    raw_candidates = list(report.move_to_shelter if eligible_items is None else eligible_items)
+    candidates: list[PackageFinding] = []
+    extra_skipped: list[tuple[PackageFinding, str]] = list(skipped_items)
+    for item in raw_candidates:
+        block_reason = check_package_policy_block(item.package)
+        if block_reason is not None:
+            extra_skipped.append((item, block_reason))
+            continue
+        candidates.append(item)
+
+    if not candidates and not extra_skipped:
         return []
     console.print(Panel.fit(t("restrict.panel")))
-    choices = []
-    for item in candidates:
-        warn = t("step5.critical_warning") if is_potentially_critical(item.package) else ""
-        choices.append(
-            questionary.Choice(
-                title=f"[{item.profile}] {item.package} — {item.reason}{warn}",
-                value=item,
-                checked=False,
+    for item, reason in extra_skipped:
+        console.print(
+            t(
+                "restrict.skipped_ineligible",
+                profile=item.profile,
+                package=item.package,
+                reason=reason,
             )
         )
+    if not candidates:
+        return []
+    choices = [
+        questionary.Choice(
+            title=f"[{item.profile}] {item.package} — {item.reason}",
+            value=item,
+            checked=False,
+        )
+        for item in candidates
+    ]
     selected: list[PackageFinding] | None = questionary.checkbox(
         t("restrict.select_prompt"),
         choices=choices,
@@ -302,6 +328,35 @@ def execute_restrict(
     return result.entries
 
 
+def _confirm_and_execute_rollback(
+    rollback_path: Path, record: RollbackRecord
+) -> RollbackSummary | None:
+    adb = find_adb()
+    current = record
+    while True:
+        if not questionary.confirm(
+            t("rollback.confirm", count=len(current.entries), serial=current.device_serial),
+            default=False,
+        ).ask():
+            console.print(t("rollback.cancelled"))
+            return None
+
+        try:
+            return execute_rollback_record(adb, current, rollback_path)
+        except StaleRecoveryRecordError as stale:
+            console.print(t("rollback.journal_changed"))
+            if stale.current_record is None:
+                sys.exit(EXIT_ERROR)
+            current = stale.current_record
+            print_rollback_panel(rollback_path, current)
+        except RecoveryLockError as exc:
+            console.print(t("rollback.locked", path=rollback_path, error=exc))
+            sys.exit(EXIT_ERROR)
+        except DeviceTargetError as exc:
+            console.print(f"[bold red]{exc}[/bold red]")
+            sys.exit(EXIT_ERROR)
+
+
 def run_rollback(
     rollback_path: Path | None,
     dry_run: bool,
@@ -325,19 +380,9 @@ def run_rollback(
         print_rollback_dry_run(record)
         return
 
-    if not questionary.confirm(
-        t("rollback.confirm", count=len(record.entries), serial=record.device_serial),
-        default=False,
-    ).ask():
-        console.print(t("rollback.cancelled"))
+    summary = _confirm_and_execute_rollback(rollback_path, record)
+    if summary is None:
         return
-
-    adb = find_adb()
-    try:
-        summary = execute_rollback_record(adb, record, rollback_path)
-    except DeviceTargetError as exc:
-        console.print(f"[bold red]{exc}[/bold red]")
-        sys.exit(EXIT_ERROR)
 
     print_rollback_outcomes(summary)
     if summary.exit_code != EXIT_OK:
@@ -541,7 +586,7 @@ def _run_harden_command(dry_run: bool) -> None:
         None,
         None,
         options,
-        Path("audits") / f"harden_{ts}",
+        Path("audits") / f"harden_{ts}_{uuid4().hex[:8]}",
         dry_run=dry_run,
         recovery_dir=DEFAULT_RECOVERY_DIR,
     )
@@ -553,14 +598,16 @@ def _confirm_provider_transmission(
     audit_dir: Path,
     exclude_categories: Sequence[str],
     redact_fields: Sequence[str],
+    *,
+    frozen_bundle: FrozenAuditBundle | None = None,
 ) -> bool:
     provider = describe_provider(agent_name, agent_cfg)  # type: ignore[arg-type]
-    preview = describe_audit_bundle(
+    bundle = frozen_bundle or freeze_audit_bundle(
         audit_dir,
         exclude_categories=exclude_categories,
         redact_fields=redact_fields,
     )
-    print_provider_preview(provider, preview)
+    print_provider_preview(provider, bundle.preview)
     if not questionary.confirm(t("step34.confirm_send", agent=agent_name), default=False).ask():
         console.print(t("step34.send_cancelled"))
         return False
@@ -568,7 +615,10 @@ def _confirm_provider_transmission(
 
 
 def _resolve_audit_write_mode(
-    args: argparse.Namespace, audit_dir: Path, serial: str | None
+    args: argparse.Namespace,
+    audit_dir: Path,
+    serial: str | None,
+    required_profiles: Collection[str] | None = None,
 ) -> tuple[bool, str | None]:
     if args.dry_run:
         return True, serial
@@ -578,7 +628,12 @@ def _resolve_audit_write_mode(
         console.print(t("step2.imported_readonly"))
         return True, None
     adb_bin = find_adb()
-    guard = verify_imported_dump_for_writes(audit_dir, adb_bin, allow_writes=True)
+    guard = verify_imported_dump_for_writes(
+        audit_dir,
+        adb_bin,
+        allow_writes=True,
+        required_profiles=required_profiles,
+    )
     if not guard.allowed:
         console.print(t("step2.write_blocked", reason=guard.reason or "unknown"))
         return True, None
@@ -591,8 +646,7 @@ def _prepare_audit_source(args: argparse.Namespace) -> tuple[Path, str | None, s
         return args.skip_dump, None, None
     adb = find_adb()
     serial = wait_for_adb_device(adb)
-    ts = datetime.now(UTC).strftime("%Y%m%d_%H%M%S")
-    audit_dir = Path("audits") / f"audit_{ts}"
+    audit_dir = allocate_audit_dir(Path("audits"))
     dump_android_state(adb, serial, audit_dir)
     return audit_dir, adb, serial
 
@@ -687,50 +741,21 @@ def _load_audit_config(config_path: Path | None) -> WrapperConfig:
         sys.exit(EXIT_ERROR)
 
 
-def _run_audit_command(args: argparse.Namespace) -> None:
-    cfg = _load_audit_config(args.config)
-    set_language(args.lang or cfg.language)
-
-    save_history = _resolve_history_preference(args, cfg)
-
-    agent_name, agent_cfg = _resolve_agent_config(cfg, args)
-    audit_dir, adb, serial = _prepare_audit_source(args)
-
-    exclude_cats = args.exclude_category or []
-    redact_fields = args.redact or []
-    if not _confirm_provider_transmission(
-        agent_name, agent_cfg, audit_dir, exclude_cats, redact_fields
-    ):
-        return
-
-    report = run_agent_with_retry(
-        agent_name=agent_name,
-        agent_cfg=agent_cfg,  # type: ignore[arg-type]
-        base_prompt=args.prompt,
-        audit_dir=audit_dir,
-        retries=args.retries,
-        exclude_categories=exclude_cats,
-        redact_fields=redact_fields,
-    )
-    _write_audit_artifacts(audit_dir, report)
-    if save_history and serial is not None:
-        _persist_audit_history(
-            audit_id=str(uuid4()),
-            audit_dir=audit_dir,
-            report=report,
-            serial=serial,
-            agent_name=agent_name,
-            agent_cfg=agent_cfg,
-            prompt_path=args.prompt,
-            include_reasons=cfg.history.include_reasons,
-            db_override=getattr(args, "db", None),
-        )
-
+def _execute_audit_actions(
+    args: argparse.Namespace,
+    report: AuditReport,
+    audit_dir: Path,
+    adb: str | None,
+    serial: str | None,
+) -> None:
     plan = build_action_plan(report, audit_dir)
     if plan.conflicts:
         console.print(t("step5.conflicts_found", conflicts=", ".join(plan.conflicts)))
 
-    effective_dry_run, verified_serial = _resolve_audit_write_mode(args, audit_dir, serial)
+    required_profiles = {i.profile for i in (*plan.eligible_disable, *plan.eligible_restrict)}
+    effective_dry_run, verified_serial = _resolve_audit_write_mode(
+        args, audit_dir, serial, required_profiles=required_profiles
+    )
     write_adb = adb or (find_adb() if not effective_dry_run else None)
 
     selected = select_packages_to_disable(
@@ -747,7 +772,11 @@ def _run_audit_command(args: argparse.Namespace) -> None:
         recovery_dir=DEFAULT_RECOVERY_DIR,
     )
 
-    restricted = select_packages_to_restrict(report, eligible_items=plan.eligible_restrict)
+    restricted = select_packages_to_restrict(
+        report,
+        eligible_items=plan.eligible_restrict,
+        skipped_items=plan.skipped_restrict,
+    )
     execute_restrict(
         write_adb,
         verified_serial,
@@ -756,6 +785,59 @@ def _run_audit_command(args: argparse.Namespace) -> None:
         dry_run=effective_dry_run,
         recovery_dir=DEFAULT_RECOVERY_DIR,
     )
+
+
+def _run_audit_command(args: argparse.Namespace) -> None:
+    cfg = _load_audit_config(args.config)
+    set_language(args.lang or cfg.language)
+
+    save_history = _resolve_history_preference(args, cfg)
+
+    agent_name, agent_cfg = _resolve_agent_config(cfg, args)
+    audit_dir, adb, serial = _prepare_audit_source(args)
+
+    exclude_cats = args.exclude_category or []
+    redact_fields = args.redact or []
+    frozen_bundle = freeze_audit_bundle(
+        audit_dir,
+        exclude_categories=exclude_cats,
+        redact_fields=redact_fields,
+    )
+    if not _confirm_provider_transmission(
+        agent_name,
+        agent_cfg,
+        audit_dir,
+        exclude_cats,
+        redact_fields,
+        frozen_bundle=frozen_bundle,
+    ):
+        return
+
+    report = run_agent_with_retry(
+        agent_name=agent_name,
+        agent_cfg=agent_cfg,  # type: ignore[arg-type]
+        base_prompt=args.prompt,
+        audit_dir=audit_dir,
+        retries=args.retries,
+        exclude_categories=exclude_cats,
+        redact_fields=redact_fields,
+        frozen_bundle=frozen_bundle,
+    )
+    _write_audit_artifacts(audit_dir, report)
+    if save_history and serial is not None:
+        _persist_audit_history(
+            audit_id=str(uuid4()),
+            audit_dir=audit_dir,
+            report=report,
+            serial=serial,
+            agent_name=agent_name,
+            agent_cfg=agent_cfg,
+            prompt_path=args.prompt,
+            include_reasons=cfg.history.include_reasons,
+            db_override=getattr(args, "db", None),
+        )
+
+    _execute_audit_actions(args, report, audit_dir, adb, serial)
 
 
 def _missing_key_hint(db_override: Path | None) -> Path | None:

@@ -469,3 +469,79 @@ def test_privacy_no_serial_api_key_or_raw_prompt_leaked_into_sqlite(tmp_path: Pa
     assert seeded_serial not in joined
     assert seeded_api_key not in joined
     assert seeded_prompt_marker not in joined
+
+
+def test_a07_empty_inventories_record_unknown_coverage_and_avoid_false_removals(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from adb_debloat_wizard import adb
+
+    # 1. dump_android_state records profile_coverage="unknown" for empty profile u10 and "complete" for u0
+    def fake_adb(
+        _adb: str, args: list[str], serial: str | None = None, timeout: float = 10.0
+    ) -> adb.AdbCommandResult:
+        cmd = " ".join(args)
+        if cmd == "shell pm list users":
+            return adb.AdbCommandResult(
+                0, "UserInfo{0:Owner:13} running\nUserInfo{10:Work:30}\n", ""
+            )
+        if cmd == "shell pm list packages -e --user 0":
+            return adb.AdbCommandResult(0, "package:com.example.a\n", "")
+        if cmd == "shell pm list packages -u --user 0":
+            return adb.AdbCommandResult(0, "package:com.example.a\n", "")
+        if cmd.startswith("shell settings get "):
+            return adb.AdbCommandResult(0, "null\n", "")
+        return adb.AdbCommandResult(0, "", "")
+
+    monkeypatch.setattr(adb, "run_adb_result", fake_adb)
+    dumped = adb.dump_android_state("adb", "SER_A07", tmp_path / "dumped")
+    meta = models.DumpMetadata.model_validate_json(
+        (dumped / "dump_meta.json").read_text(encoding="utf-8")
+    )
+    assert meta.profile_coverage == {"u0": "complete", "u10": "unknown"}
+
+    empty_report = models.AuditReport(safe_to_disable=[], move_to_shelter=[], manual_review=[])
+    dumped_snap = build_audit_snapshot(dumped, empty_report, audit_id="dumped-1")
+    dumped_u10 = next(p for p in dumped_snap.profiles if p.profile_id == 10)
+    assert dumped_u10.coverage == "unknown"
+
+    # 2. Three empty inventory files (even without dump_meta quality) -> coverage="unknown", not "complete"
+    dump_populated = _make_dump(
+        tmp_path / "pop",
+        u0_enabled=("com.example.a", "com.example.b"),
+        u10_enabled=None,
+    )
+    dump_empty_u0 = _make_dump(
+        tmp_path / "empty_u0",
+        u0_enabled=(),
+        u0_disabled=(),
+        u0_uninstalled=(),
+        u10_enabled=None,
+    )
+    snap_pop = build_audit_snapshot(dump_populated, empty_report, audit_id="pop-1")
+    snap_empty = build_audit_snapshot(dump_empty_u0, empty_report, audit_id="empty-1")
+    assert snap_pop.profiles[0].coverage == "complete"
+    assert snap_empty.profiles[0].coverage == "unknown"
+
+    diff_uncertain = diff_snapshots(
+        StoredAuditSnapshot("dev-1", None, snap_pop),
+        StoredAuditSnapshot("dev-1", None, snap_empty),
+    )
+    assert diff_uncertain.package_changes
+    assert all(c.kind == "unknown_coverage" for c in diff_uncertain.package_changes)
+    assert not any(c.kind == "removed" for c in diff_uncertain.package_changes)
+
+    # 3. Confirmed removal still reported when both snapshots have populated complete coverage
+    dump_after = _make_dump(
+        tmp_path / "after_pop",
+        u0_enabled=("com.example.a",),
+        u10_enabled=None,
+    )
+    snap_after = build_audit_snapshot(dump_after, empty_report, audit_id="pop-2")
+    diff_confirmed = diff_snapshots(
+        StoredAuditSnapshot("dev-1", None, snap_pop),
+        StoredAuditSnapshot("dev-1", None, snap_after),
+    )
+    assert [(c.package, c.kind) for c in diff_confirmed.package_changes] == [
+        ("com.example.b", "removed")
+    ]

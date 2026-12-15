@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import subprocess
 from pathlib import Path
 
 import httpx
@@ -223,3 +224,75 @@ def test_parse_args_model_override(monkeypatch: pytest.MonkeyPatch) -> None:
     args = cli.parse_args()
     assert args.agent == "openai"
     assert args.model == "gpt-4.1"
+
+
+def test_a08_cli_agent_timeouts_retry_cleanly_without_leaking_diagnostics_and_config_errors_stop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    i18n.set_language("en")
+    audit_dir = _make_dump(tmp_path)
+
+    # 1. All attempts time out -> retries=2 executes 3 bounded attempts and exits 1 with localized message
+    monkeypatch.setattr(agent.shutil, "which", lambda _cmd: "/usr/bin/fake-agent")
+    calls = {"count": 0}
+
+    def always_timeout(*_args: object, **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        calls["count"] += 1
+        raise subprocess.TimeoutExpired(cmd=["fake-agent"], timeout=15)
+
+    monkeypatch.setattr(agent.subprocess, "run", always_timeout)
+    cli_cfg = models.CliAgentConfig(
+        command=["fake-agent", "--stdin"],
+        input_mode="stdin",
+        output_mode="stdout",
+        timeout_seconds=15,
+    )
+    with pytest.raises(SystemExit) as exc_info:
+        agent.run_agent_with_retry("fake", cli_cfg, None, audit_dir, retries=2)
+    assert exc_info.value.code == 1
+    assert calls["count"] == 3
+    out = capsys.readouterr().out
+    assert "timed out after 15s" in out
+    assert "Failed to obtain a valid audit report." in out
+
+    # 2. Timeout on attempt 1, valid JSON on attempt 2 -> succeeds and keeps timeout diagnostic out of prompt 2
+    seen_inputs: list[str] = []
+    attempt_num = {"n": 0}
+
+    def timeout_then_ok(
+        *_args: object, input: str | None = None, **_kwargs: object
+    ) -> subprocess.CompletedProcess[str]:
+        attempt_num["n"] += 1
+        assert input is not None
+        seen_inputs.append(input)
+        if attempt_num["n"] == 1:
+            raise subprocess.TimeoutExpired(cmd=["fake-agent"], timeout=15)
+        return subprocess.CompletedProcess(
+            args=["fake-agent"],
+            returncode=0,
+            stdout=json.dumps({"safe_to_disable": [], "move_to_shelter": [], "manual_review": []}),
+            stderr="",
+        )
+
+    monkeypatch.setattr(agent.subprocess, "run", timeout_then_ok)
+    report = agent.run_agent_with_retry("fake", cli_cfg, None, audit_dir, retries=1)
+    assert report.safe_to_disable == []
+    assert len(seen_inputs) == 2
+    assert "timed out" not in seen_inputs[1]
+    assert "Previous Attempt Validation Error" not in seen_inputs[1]
+
+    # 3. Missing binary / missing API key stops immediately on attempt 1 without retrying
+    monkeypatch.setattr(agent.shutil, "which", lambda _cmd: None)
+    with pytest.raises(SystemExit) as bin_exc:
+        agent.run_agent_with_retry("fake", cli_cfg, None, audit_dir, retries=2)
+    assert bin_exc.value.code == 1
+    assert "not found in PATH" in capsys.readouterr().out
+
+    monkeypatch.delenv("MISSING_KEY_A08", raising=False)
+    api_cfg = models.ApiAgentConfig(
+        kind="openai_compat", model="gpt-4.1-mini", api_key_env="MISSING_KEY_A08"
+    )
+    with pytest.raises(SystemExit) as key_exc:
+        agent.run_agent_with_retry("openai", api_cfg, None, audit_dir, retries=2)
+    assert key_exc.value.code == 1
+    assert "MISSING_KEY_A08" in capsys.readouterr().out

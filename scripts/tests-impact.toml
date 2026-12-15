@@ -73,6 +73,7 @@
 "scripts/inspect_archives.py" = ["tests/test_packaging_hygiene.py", "tests/test_release.py"]
 "scripts/check_release.py" = ["tests/test_release.py"]
 "scripts/release_manifest.py" = ["tests/test_release.py"]
+"scripts/run_storage_compat.py" = ["tests/test_release.py"]
 "scripts/smoke_distribution.py" = ["tests/test_release.py"]
 "tests/test_packaging_hygiene.py" = ["tests/test_packaging_hygiene.py"]
 "tests/test_release.py" = ["tests/test_release.py"]

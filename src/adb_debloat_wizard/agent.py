@@ -18,7 +18,12 @@ from pydantic import ValidationError
 from rich.panel import Panel
 
 from adb_debloat_wizard.i18n import console, get_translator, t
-from adb_debloat_wizard.llm_api import DEFAULT_BASE_URLS, call_llm_api
+from adb_debloat_wizard.llm_api import (
+    DEFAULT_BASE_URLS,
+    ProviderConfigError,
+    TransientProviderError,
+    call_llm_api,
+)
 from adb_debloat_wizard.models import AgentConfig, ApiAgentConfig, AuditReport, CliAgentConfig
 
 AUDIT_CATEGORIES: tuple[tuple[str, str], ...] = (
@@ -73,6 +78,15 @@ class BundlePreview:
     excluded_categories: tuple[str, ...]
     redacted_fields: tuple[str, ...]
     total_bytes: int
+
+
+@dataclass(frozen=True, slots=True)
+class FrozenAuditBundle:
+    """Immutable sanitized audit bundle shared verbatim between preview and all transmission attempts."""
+
+    preview: BundlePreview
+    rendered_bundle: str
+    redacted_values: frozenset[str]
 
 
 @dataclass(frozen=True, slots=True)
@@ -163,12 +177,13 @@ def _collect_bundle_sections(
     return sections, redacted_values, active_categories
 
 
-def describe_audit_bundle(
+def freeze_audit_bundle(
     audit_dir: Path,
     exclude_categories: Collection[str] = (),
     redact_fields: Collection[str] = (),
-) -> BundlePreview:
-    sections, _, active_categories = _collect_bundle_sections(
+) -> FrozenAuditBundle:
+    """Read, sanitize, and freeze an immutable audit bundle for preview and transmission."""
+    sections, redacted_values, active_categories = _collect_bundle_sections(
         audit_dir,
         exclude_categories=exclude_categories,
         redact_fields=redact_fields,
@@ -176,13 +191,30 @@ def describe_audit_bundle(
     rendered = "\n\n".join(
         f'<file name="{path.name}">\n{content}\n</file>' for _, path, content in sections
     )
-    return BundlePreview(
+    preview = BundlePreview(
         categories=tuple(active_categories),
         files=tuple(path.name for _, path, _ in sections),
         excluded_categories=tuple(sorted({c for c in exclude_categories if c.strip()})),
         redacted_fields=tuple(sorted({f for f in redact_fields if f.strip()})),
         total_bytes=len(rendered.encode("utf-8")),
     )
+    return FrozenAuditBundle(
+        preview=preview,
+        rendered_bundle=rendered,
+        redacted_values=frozenset(redacted_values),
+    )
+
+
+def describe_audit_bundle(
+    audit_dir: Path,
+    exclude_categories: Collection[str] = (),
+    redact_fields: Collection[str] = (),
+) -> BundlePreview:
+    return freeze_audit_bundle(
+        audit_dir,
+        exclude_categories=exclude_categories,
+        redact_fields=redact_fields,
+    ).preview
 
 
 def load_audit_bundle(
@@ -190,14 +222,11 @@ def load_audit_bundle(
     exclude_categories: Collection[str] = (),
     redact_fields: Collection[str] = (),
 ) -> str:
-    sections, _, _ = _collect_bundle_sections(
+    return freeze_audit_bundle(
         audit_dir,
         exclude_categories=exclude_categories,
         redact_fields=redact_fields,
-    )
-    return "\n\n".join(
-        f'<file name="{path.name}">\n{content}\n</file>' for _, path, content in sections
-    )
+    ).rendered_bundle
 
 
 def resolve_prompt_path(explicit: Path | None = None) -> Path:
@@ -223,30 +252,34 @@ def build_prompt(
     feedback_error: str | None = None,
     exclude_categories: Collection[str] = (),
     redact_fields: Collection[str] = (),
+    *,
+    frozen_bundle: FrozenAuditBundle | None = None,
+    prompt_template_text: str | None = None,
 ) -> str:
     schema = json.dumps(AuditReport.model_json_schema(), indent=2)
-    sections, redacted_values, _ = _collect_bundle_sections(
+    resolved_bundle = frozen_bundle or freeze_audit_bundle(
         audit_dir,
         exclude_categories=exclude_categories,
         redact_fields=redact_fields,
     )
-    bundle = "\n\n".join(
-        f'<file name="{path.name}">\n{content}\n</file>' for _, path, content in sections
+    template = (
+        prompt_template_text
+        if prompt_template_text is not None
+        else resolve_prompt_path(base_prompt).read_text(encoding="utf-8").strip()
     )
-    prompt_path = resolve_prompt_path(base_prompt)
 
     prompt = (
-        f"{prompt_path.read_text(encoding='utf-8').strip()}\n\n"
+        f"{template}\n\n"
         "### Execution Constraints\n"
         "- All audit files are provided inline below inside <file> tags.\n"
         "- Do NOT invoke any shell, ADB, or external tools, and do NOT modify any files.\n"
         f"- Write all 'reason' field values in {get_translator().language_name}.\n"
         "- Return ONLY raw JSON matching the JSON Schema below (no markdown, no prose).\n\n"
         f"### JSON Schema\n{schema}\n\n"
-        f"### Audit Data\n{bundle}\n"
+        f"### Audit Data\n{resolved_bundle.rendered_bundle}\n"
     )
     if feedback_error:
-        safe_feedback = _scrub_redacted_values(feedback_error, redacted_values)
+        safe_feedback = _scrub_redacted_values(feedback_error, resolved_bundle.redacted_values)
         prompt += (
             "\n### Previous Attempt Validation Error (FIX THIS)\n"
             f"{safe_feedback}\n"
@@ -300,14 +333,14 @@ def _build_agent_command(
     if os.name == "nt":
         cmdline_len = sum(len(part) + 3 for part in cmd)
         if cmdline_len > 30_000:
-            raise RuntimeError(t("errors.windows_cmdline_limit", length=cmdline_len))
+            raise ProviderConfigError(t("errors.windows_cmdline_limit", length=cmdline_len))
     return cmd
 
 
 def _run_cli_agent_once(agent: CliAgentConfig, prompt: str, audit_dir: Path) -> AuditReport:
     binary = shutil.which(agent.command[0])
     if not binary:
-        raise FileNotFoundError(t("errors.agent_binary_not_found", binary=agent.command[0]))
+        raise ProviderConfigError(t("errors.agent_binary_not_found", binary=agent.command[0]))
 
     with tempfile.TemporaryDirectory(
         prefix="andro_audit_",
@@ -328,29 +361,34 @@ def _run_cli_agent_once(agent: CliAgentConfig, prompt: str, audit_dir: Path) -> 
         )
         env = build_agent_env(agent)
 
-        proc = subprocess.run(
-            cmd,
-            check=False,
-            input=prompt if agent.input_mode == "stdin" else None,
-            stdin=None if agent.input_mode == "stdin" else subprocess.DEVNULL,
-            cwd=tmp_path,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=agent.timeout_seconds,
-            env=env,
-            shell=False,
-        )
+        try:
+            proc = subprocess.run(
+                cmd,
+                check=False,
+                input=prompt if agent.input_mode == "stdin" else None,
+                stdin=None if agent.input_mode == "stdin" else subprocess.DEVNULL,
+                cwd=tmp_path,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=agent.timeout_seconds,
+                env=env,
+                shell=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise TransientProviderError(
+                t("errors.agent_timeout", binary=agent.command[0], timeout=agent.timeout_seconds)
+            ) from exc
 
         if proc.returncode != 0:
-            raise RuntimeError(
+            raise TransientProviderError(
                 t("errors.agent_exit_code", code=proc.returncode, stderr=proc.stderr[:1500])
             )
 
         if agent.output_mode == "file":
             if not output_file.exists():
-                raise FileNotFoundError(t("errors.output_file_missing", path=output_file))
+                raise TransientProviderError(t("errors.output_file_missing", path=output_file))
             raw_output = output_file.read_text(encoding="utf-8")
         else:
             raw_output = proc.stdout
@@ -375,17 +413,25 @@ def run_agent_with_retry(
     retries: int,
     exclude_categories: Collection[str] = (),
     redact_fields: Collection[str] = (),
+    *,
+    frozen_bundle: FrozenAuditBundle | None = None,
 ) -> AuditReport:
     console.print(Panel.fit(t("step34.panel", agent=agent_name)))
+    bundle = frozen_bundle or freeze_audit_bundle(
+        audit_dir,
+        exclude_categories=exclude_categories,
+        redact_fields=redact_fields,
+    )
+    prompt_template_text = resolve_prompt_path(base_prompt).read_text(encoding="utf-8").strip()
 
-    last_error: str | None = None
+    last_validation_error: str | None = None
     for attempt in range(1, retries + 2):
         prompt = build_prompt(
             base_prompt,
             audit_dir,
-            feedback_error=last_error,
-            exclude_categories=exclude_categories,
-            redact_fields=redact_fields,
+            feedback_error=last_validation_error,
+            frozen_bundle=bundle,
+            prompt_template_text=prompt_template_text,
         )
         console.print(t("step34.running", agent=agent_name, attempt=attempt, total=retries + 1))
 
@@ -393,9 +439,16 @@ def run_agent_with_retry(
             report = run_agent_once(agent_cfg, prompt, audit_dir)
             console.print(t("step34.validated"))
             return report
-        except (ValidationError, ValueError, RuntimeError, FileNotFoundError) as exc:
-            last_error = str(exc)
-            console.print(t("step34.validation_error", attempt=attempt, error=last_error))
+        except ProviderConfigError as exc:
+            console.print(f"[bold red]{exc}[/bold red]")
+            sys.exit(1)
+        except TransientProviderError as exc:
+            console.print(t("step34.provider_error", attempt=attempt, error=exc))
+        except (ValidationError, ValueError) as exc:
+            last_validation_error = str(exc)
+            console.print(
+                t("step34.validation_error", attempt=attempt, error=last_validation_error)
+            )
 
     console.print(f"[bold red]{t('errors.failed_report')}[/bold red]")
     sys.exit(1)

@@ -9,7 +9,15 @@ from pathlib import Path
 from typing import Annotated, Literal, Self
 from uuid import uuid4
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    PrivateAttr,
+    ValidationInfo,
+    field_validator,
+    model_validator,
+)
 
 PACKAGE_PATTERN = r"^[a-zA-Z0-9_]+(\.[a-zA-Z0-9_]+)+$"
 PROFILE_PATTERN = r"^u\d+$"
@@ -299,6 +307,9 @@ class DumpMetadata(BaseModel):
     device_serial: str = Field(..., min_length=1)
     created_at: str = Field(..., min_length=1)
     package_fingerprints: dict[str, str] = Field(default_factory=dict)
+    profile_coverage: dict[str, Literal["complete", "partial", "unknown"]] = Field(
+        default_factory=dict
+    )
 
     @field_validator("device_serial")
     @classmethod
@@ -415,6 +426,7 @@ class SettingRollbackEntry(_RollbackEntryBase):
     previous_value: str | None = None
     intended_value: str | None = None
     intended_value_unavailable: bool = False
+    group_id: str | None = None
 
     @model_validator(mode="after")
     def validate_setting_state(self) -> SettingRollbackEntry:
@@ -444,6 +456,7 @@ class RollbackRecord(BaseModel):
     created_at: str = Field(..., min_length=1)
     device_serial: str = Field(..., min_length=1)
     entries: list[RollbackEntry]
+    _loaded_file_digest: str | None = PrivateAttr(default=None)
 
     @field_validator("device_serial")
     @classmethod

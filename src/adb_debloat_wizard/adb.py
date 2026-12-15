@@ -14,12 +14,14 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal, cast
+from uuid import uuid4
 
 import questionary
 from rich.panel import Panel
 
 from adb_debloat_wizard.i18n import console, t
 from adb_debloat_wizard.models import (
+    PACKAGE_PATTERN,
     AppOpMode,
     AppOpsRollbackEntry,
     DisableUserRollbackEntry,
@@ -446,21 +448,81 @@ HARDENING_OPTIONS: tuple[HardeningOption, ...] = (
 )
 
 
+def allocate_audit_dir(
+    base_dir: Path = Path("audits"),
+    *,
+    prefix: str = "audit",
+    now: datetime | None = None,
+) -> Path:
+    """Exclusively create a unique output directory for a single capture run."""
+    base_dir.mkdir(parents=True, exist_ok=True)
+    stamp = (now or datetime.now(UTC)).strftime("%Y%m%d_%H%M%S")
+    for _ in range(10):
+        candidate = base_dir / f"{prefix}_{stamp}_{uuid4().hex[:8]}"
+        try:
+            candidate.mkdir(exist_ok=False)
+            return candidate
+        except FileExistsError:
+            continue
+    raise RuntimeError("Failed to allocate unique audit directory")
+
+
 def _dump_device_admins(adb: str, serial: str, out_dir: Path) -> None:
     res = run_adb_result(
         adb, ["shell", "dumpsys", "device_policy"], serial=serial, timeout=ADB_TIMEOUT_DUMP
     )
-    raw = res.stdout if not res.timed_out else ""
+    if (
+        res.timed_out
+        or res.returncode != 0
+        or res.stderr.strip()
+        or _looks_like_adb_error(res.stdout)
+    ):
+        (out_dir / "device_admins.txt").write_text("<unreadable>\n", encoding="utf-8")
+        return
     lines = sorted(
         {
             line.strip()
-            for line in raw.replace("\r", "").splitlines()
+            for line in res.stdout.replace("\r", "").splitlines()
             if DEVICE_ADMIN_LINE_RE.search(line)
         }
     )
     (out_dir / "device_admins.txt").write_text(
         "\n".join(lines) + ("\n" if lines else ""), encoding="utf-8"
     )
+
+
+def _parse_special_appop_lines(stdout: str) -> ReadState[tuple[str, ...]]:
+    if _looks_like_adb_error(stdout):
+        return ReadState(status="unknown", error=stdout.strip())
+    lines = [line.strip() for line in stdout.replace("\r", "").splitlines() if line.strip()]
+    if not lines:
+        return ReadState(status="value", value=())
+    if any(not re.fullmatch(PACKAGE_PATTERN, line) for line in lines):
+        return ReadState(
+            status="unknown",
+            error=f"Unrecognized appops query-op output: {lines[0][:120]}",
+        )
+    return ReadState(status="value", value=tuple(sorted(set(lines))))
+
+
+def read_special_appop_grants(
+    adb: str, serial: str, uid: str, op: str
+) -> ReadState[tuple[str, ...]]:
+    """Query special AppOp grants, distinguishing confirmed none from read failures."""
+    res = run_adb_result(
+        adb,
+        ["shell", "cmd", "appops", "query-op", "--user", uid, op, "allow"],
+        serial=serial,
+        timeout=ADB_TIMEOUT_QUICK,
+    )
+    if res.timed_out:
+        return ReadState(status="unknown", error=f"Timed out querying {op}")
+    if res.returncode != 0 or res.stderr.strip():
+        return ReadState(
+            status="unknown",
+            error=res.stderr.strip() or res.stdout.strip() or f"exit={res.returncode}",
+        )
+    return _parse_special_appop_lines(res.stdout)
 
 
 def _dump_special_access(adb: str, serial: str, user_ids: list[str], out_dir: Path) -> None:
@@ -476,22 +538,13 @@ def _dump_special_access(adb: str, serial: str, user_ids: list[str], out_dir: Pa
     ]
     for uid in user_ids:
         for op in SPECIAL_APPOPS:
-            res = run_adb_result(
-                adb,
-                ["shell", "cmd", "appops", "query-op", "--user", uid, op, "allow"],
-                serial=serial,
-                timeout=ADB_TIMEOUT_QUICK,
-            )
-            pkgs = (
-                sorted(
-                    line.strip()
-                    for line in res.stdout.replace("\r", "").splitlines()
-                    if line.strip()
-                )
-                if not res.timed_out and res.returncode == 0
-                else []
-            )
-            sections.append(f"u{uid} {op} allow={','.join(pkgs) if pkgs else 'none'}")
+            grants = read_special_appop_grants(adb, serial, uid, op)
+            if grants.status == "unknown":
+                formatted = "<unreadable>"
+            else:
+                pkgs = grants.value or ()
+                formatted = ",".join(pkgs) if pkgs else "none"
+            sections.append(f"u{uid} {op} allow={formatted}")
     (out_dir / "special_access.txt").write_text("\n".join(sections) + "\n", encoding="utf-8")
 
 
@@ -733,9 +786,9 @@ def build_rollback_adb_commands(entry: RollbackEntry) -> list[list[str]]:
     return [build_rollback_adb_args(entry)]
 
 
-def dump_android_state(adb: str, serial: str, out_dir: Path) -> Path:
+def dump_android_state(adb: str, serial: str, out_dir: Path, *, exclusive: bool = False) -> Path:
     console.print(Panel.fit(t("step2.panel", out_dir=out_dir)))
-    out_dir.mkdir(parents=True, exist_ok=True)
+    out_dir.mkdir(parents=True, exist_ok=not exclusive)
 
     users_raw = run_adb(
         adb, ["shell", "pm", "list", "users"], serial=serial, timeout=ADB_TIMEOUT_PACKAGE
@@ -745,11 +798,16 @@ def dump_android_state(adb: str, serial: str, out_dir: Path) -> Path:
 
     empty_profiles: list[str] = []
     fingerprints: dict[str, str] = {}
+    profile_coverage: dict[str, Literal["complete", "partial", "unknown"]] = {}
     for uid in user_ids:
         count, fp = _dump_profile_packages(adb, serial, uid, out_dir)
-        fingerprints[f"u{uid}"] = fp
+        profile_label = f"u{uid}"
+        fingerprints[profile_label] = fp
         if count == 0:
-            empty_profiles.append(f"u{uid}")
+            empty_profiles.append(profile_label)
+            profile_coverage[profile_label] = "unknown"
+        else:
+            profile_coverage[profile_label] = "complete"
 
     services_raw = run_adb(
         adb, ["shell", "dumpsys", "activity", "services"], serial=serial, timeout=ADB_TIMEOUT_DUMP
@@ -768,6 +826,7 @@ def dump_android_state(adb: str, serial: str, out_dir: Path) -> Path:
         device_serial=serial,
         created_at=datetime.now(UTC).isoformat(),
         package_fingerprints=fingerprints,
+        profile_coverage=profile_coverage,
     )
     (out_dir / "dump_meta.json").write_text(meta.model_dump_json(indent=2), encoding="utf-8")
 

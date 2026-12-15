@@ -1334,8 +1334,8 @@ def test_recovery_concurrent_attempts_preserve_valid_journal(
         rec = recovery.load_recovery_record(path)
         try:
             return recovery.execute_rollback_record("adb", rec, path)
-        except PermissionError:
-            # Windows os.replace can raise WinError 5 under concurrent replace on the same target.
+        except (PermissionError, recovery.RecoveryConcurrencyError):
+            # Concurrent access is rejected via exclusive lock, stale-revision check, or WinError 5.
             return None
 
     with ThreadPoolExecutor(max_workers=2) as pool:
@@ -1476,3 +1476,93 @@ def test_recovery_randomized_journal_transitions_never_corrupt_or_regress(
             assert writes == []
         if final_status in ("conflict", "uncertain"):
             assert not summary.is_complete
+
+
+def test_a02_stale_rollback_rejected_without_discarding_newer_entries_and_cli_reconfirms(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    i18n.set_language("en")
+    entry1 = models.SettingRollbackEntry(
+        namespace="global",
+        key="wifi_scan_always_enabled",
+        previous_present=True,
+        previous_value="1",
+        intended_value="0",
+        status="completed",
+    )
+    entry2 = models.SettingRollbackEntry(
+        namespace="global",
+        key="ble_scan_always_enabled",
+        previous_present=True,
+        previous_value="1",
+        intended_value="0",
+        status="completed",
+    )
+    rb_path = _write_v2_record(tmp_path / "rollback_20261215_010000_tx1.json", "DEV1", [entry1])
+
+    # Reader 1 loads the 1-entry journal before Writer 2 appends entry2
+    stale_record = recovery.load_recovery_record(rb_path)
+
+    writer2_record = recovery.load_recovery_record(rb_path)
+    writer2_record.entries.append(entry2)
+    recovery.save_record_atomic(rb_path, writer2_record)
+
+    # Device already has entry1 reverted (1) and entry2 still applied (0)
+    settings_state = {"wifi_scan_always_enabled": "1", "ble_scan_always_enabled": "0"}
+    writes: list[list[str]] = []
+
+    def fake_adb(
+        _adb: str, args: list[str], serial: str | None = None, timeout: float = 10.0
+    ) -> adb.AdbCommandResult:
+        if args == ["devices"]:
+            return adb.AdbCommandResult(0, "List of devices attached\nDEV1\tdevice\n", "")
+        if args[:3] == ["shell", "settings", "get"]:
+            return adb.AdbCommandResult(0, f"{settings_state[args[4]]}\n", "")
+        if args[:3] == ["shell", "settings", "put"]:
+            writes.append(args)
+            settings_state[args[4]] = args[5]
+            return adb.AdbCommandResult(0, "", "")
+        return adb.AdbCommandResult(0, "", "")
+
+    monkeypatch.setattr(adb, "run_adb_result", fake_adb)
+
+    # Stale rollback fails closed before touching ADB or overwriting entry2
+    with pytest.raises(recovery.StaleRecoveryRecordError) as stale_exc:
+        recovery.execute_rollback_record("adb", stale_record, rb_path)
+    assert stale_exc.value.current_record is not None
+    assert stale_exc.value.current_digest == recovery.compute_recovery_file_digest(rb_path)
+    assert len(stale_exc.value.current_record.entries) == 2
+    assert writes == []
+    assert len(recovery.load_recovery_record(rb_path).entries) == 2
+
+    # Exclusive journal lock rejects concurrent lock holder
+    with (
+        recovery.recovery_journal_lock(rb_path),
+        pytest.raises(recovery.RecoveryLockError),
+    ):
+        recovery.execute_rollback_record("adb", writer2_record, rb_path)
+
+    # CLI run_rollback re-prompts when journal changed between confirmation and execution
+    monkeypatch.setattr(cli, "find_adb", lambda: "adb")
+    rb_cli = _write_v2_record(tmp_path / "rollback_20261215_010001_tx2.json", "DEV1", [entry1])
+    confirm_counts: list[str] = []
+    confirm_answers = iter([True, True])
+
+    def fake_confirm(prompt: str, default: bool = False) -> object:
+        confirm_counts.append(prompt)
+        if len(confirm_counts) == 1:
+            latest = recovery.load_recovery_record(rb_cli)
+            latest.entries.append(entry2.model_copy(update={"entry_id": "e2"}))
+            recovery.save_record_atomic(rb_cli, latest)
+        return type("_Ask", (), {"ask": lambda _s: next(confirm_answers)})()
+
+    monkeypatch.setattr(questionary, "confirm", fake_confirm)
+    settings_state = {"wifi_scan_always_enabled": "1", "ble_scan_always_enabled": "0"}
+    cli.run_rollback(rb_cli, dry_run=False)
+    out = capsys.readouterr().out
+    assert len(confirm_counts) == 2
+    assert "changed" in out.lower()
+    final_rec = recovery.load_recovery_record(rb_cli)
+    assert len(final_rec.entries) == 2
+    assert all(e.status == "rolled_back" for e in final_rec.entries)
+    assert settings_state["ble_scan_always_enabled"] == "1"

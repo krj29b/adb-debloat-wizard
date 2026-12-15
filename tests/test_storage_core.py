@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import errno
 import getpass
 import hashlib
+import os
 import sqlite3
 import stat
 import subprocess
@@ -540,3 +542,100 @@ def test_backup_secures_temp_file_before_writing_bytes(
     assert report.ok
     assert observed == [(True, 0)]
     _assert_private_perms(dest)
+
+
+def test_a09_check_database_and_backup_reject_unrelated_uninitialized_or_broken_schemas(
+    tmp_path: Path,
+) -> None:
+    # 1. Unrelated SQLite file (arbitrary table, user_version=0) -> ok is False, schema_status="unrelated"
+    unrelated_db = tmp_path / "unrelated.sqlite3"
+    with closing(sqlite3.connect(unrelated_db)) as raw:
+        raw.execute("CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)")
+        raw.execute("INSERT INTO notes (body) VALUES ('hello')")
+        raw.commit()
+    unrelated_report = check_database(unrelated_db)
+    assert not unrelated_report.ok
+    assert unrelated_report.schema_status == "unrelated"
+    assert unrelated_report.schema_errors
+
+    with pytest.raises(DatabaseCorruptError):
+        backup_database(unrelated_db, tmp_path / "bak_unrelated.sqlite3")
+    assert not (tmp_path / "bak_unrelated.sqlite3").exists()
+
+    # 2. Uninitialized empty SQLite file (user_version=0, no tables)
+    empty_db = tmp_path / "uninitialized.sqlite3"
+    with closing(sqlite3.connect(empty_db)) as raw:
+        raw.execute("PRAGMA user_version = 0")
+    empty_report = check_database(empty_db)
+    assert not empty_report.ok
+    assert empty_report.schema_status == "uninitialized"
+
+    # 3. Missing required table/column on declared v2 schema -> invalid_schema
+    broken_db = tmp_path / "broken_v2.sqlite3"
+    with closing(sqlite3.connect(broken_db)) as raw:
+        raw.execute("CREATE TABLE devices (device_id TEXT PRIMARY KEY)")
+        raw.execute("PRAGMA user_version = 2")
+    broken_report = check_database(broken_db)
+    assert not broken_report.ok
+    assert broken_report.schema_status == "invalid_schema"
+    assert any(
+        "missing required columns" in err or "Missing required table" in err
+        for err in broken_report.schema_errors
+    )
+
+    with pytest.raises(DatabaseCorruptError):
+        backup_database(broken_db, tmp_path / "bak_broken.sqlite3")
+    assert not (tmp_path / "bak_broken.sqlite3").exists()
+
+    # 4. Valid empty initialized v2 history DB -> ok is True, schema_status="valid"
+    valid_empty = tmp_path / "valid_empty.sqlite3"
+    with closing(connect_read_write(valid_empty)[0]) as conn:
+        ensure_schema(conn, db_path=valid_empty)
+    valid_report = check_database(valid_empty)
+    assert valid_report.ok
+    assert valid_report.schema_status == "valid"
+    assert valid_report.schema_errors == ()
+    assert valid_report.device_count == 0
+    assert valid_report.audit_count == 0
+
+
+def test_a11_backup_hardlink_fallback_refuses_concurrent_destination_without_overwrite(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from adb_debloat_wizard.storage import database as db_mod
+
+    db_path = tmp_path / "src" / "history.sqlite3"
+    key = load_or_create_installation_key(tmp_path / "keys" / "installation.key", db_path=db_path)
+    with closing(connect_read_write(db_path)[0]) as conn:
+        ensure_schema(conn, db_path=db_path)
+        save_audit_snapshot(
+            conn, _sample_snapshot(), serial_hmac=compute_serial_hmac("SER_A11", key)
+        )
+
+    dest = tmp_path / "backups" / "concurrent_dest.sqlite3"
+
+    def fail_link_and_race(_src: Path, dst: Path) -> None:
+        # Simulate another process creating dst immediately before fallback runs
+        dst.write_bytes(b"competing-backup-file")
+        raise OSError(errno.EOPNOTSUPP, "hard links not supported")
+
+    monkeypatch.setattr(os, "link", fail_link_and_race)
+    with pytest.raises(BackupExistsError):
+        backup_database(db_path, dest)
+
+    assert dest.read_bytes() == b"competing-backup-file"
+    leftover_tmps = list((tmp_path / "backups").glob(".*.tmp*"))
+    assert leftover_tmps == []
+
+    # Fallback succeeds cleanly when destination remains absent
+    dest_ok = tmp_path / "backups" / "fallback_ok.sqlite3"
+
+    def fail_link_clean(_src: Path, _dst: Path) -> None:
+        raise OSError(errno.EOPNOTSUPP, "hard links not supported")
+
+    monkeypatch.setattr(os, "link", fail_link_clean)
+    report = backup_database(db_path, dest_ok)
+    assert report.ok
+    assert report.audit_count == 1
+    assert db_mod.check_database(dest_ok).ok
+    assert list((tmp_path / "backups").glob(".*.tmp*")) == []

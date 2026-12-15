@@ -48,10 +48,20 @@ def _make_multi_profile_dump(tmp_path: Path, serial: str = "DEV_A") -> Path:
         [],
         ["package:com.example.bloat", "package:com.android.systemui"],
     )
+    fp10 = adb.compute_profile_package_fingerprint(
+        [],
+        ["package:com.example.bloat"],
+        ["package:com.example.bloat"],
+    )
+    fp11 = adb.compute_profile_package_fingerprint(
+        [],
+        [],
+        ["package:com.example.bloat"],
+    )
     meta = models.DumpMetadata(
         device_serial=serial,
         created_at=datetime.now(UTC).isoformat(),
-        package_fingerprints={"u0": fp0},
+        package_fingerprints={"u0": fp0, "u10": fp10, "u11": fp11},
     )
     (audit_dir / "dump_meta.json").write_text(meta.model_dump_json(indent=2), encoding="utf-8")
     return audit_dir
@@ -230,7 +240,17 @@ def test_b07_imported_dump_defaults_readonly_and_blocks_wrong_or_stale_device(
 ) -> None:
     audit_dir = _make_multi_profile_dump(tmp_path, serial="DEV_A")
     connected = ["DEV_B"]
-    live_fp = "package:com.example.bloat\npackage:com.android.systemui\n"
+    live_by_uid: dict[tuple[str, str], str] = {
+        ("0", "-e"): "package:com.example.bloat\npackage:com.android.systemui\n",
+        ("0", "-d"): "",
+        ("0", "-u"): "package:com.example.bloat\npackage:com.android.systemui\n",
+        ("10", "-e"): "",
+        ("10", "-d"): "package:com.example.bloat\n",
+        ("10", "-u"): "package:com.example.bloat\n",
+        ("11", "-e"): "",
+        ("11", "-d"): "",
+        ("11", "-u"): "package:com.example.bloat\n",
+    }
 
     def fake_run_adb_result(
         _adb: str, args: list[str], serial: str | None = None, timeout: float = 10.0
@@ -238,10 +258,9 @@ def test_b07_imported_dump_defaults_readonly_and_blocks_wrong_or_stale_device(
         if args == ["devices"]:
             body = "\n".join(f"{s}\tdevice" for s in connected)
             return adb.AdbCommandResult(0, f"List of devices attached\n{body}\n", "")
-        if args[:5] == ["shell", "pm", "list", "packages", "-e"]:
-            return adb.AdbCommandResult(0, live_fp, "")
-        if args[:5] == ["shell", "pm", "list", "packages", "-u"]:
-            return adb.AdbCommandResult(0, live_fp, "")
+        if args[:4] == ["shell", "pm", "list", "packages"]:
+            flag, uid = args[4], args[6]
+            return adb.AdbCommandResult(0, live_by_uid.get((uid, flag), ""), "")
         return adb.AdbCommandResult(0, "", "")
 
     monkeypatch.setattr(adb, "run_adb_result", fake_run_adb_result)
@@ -258,13 +277,18 @@ def test_b07_imported_dump_defaults_readonly_and_blocks_wrong_or_stale_device(
 
     # A connected, but live package state drifted -> stale_dump
     connected = ["DEV_A"]
-    live_fp = "package:com.example.different\n"
+    live_by_uid[("0", "-e")] = "package:com.example.different\n"
     res_drifted = planner.verify_imported_dump_for_writes(audit_dir, "adb", allow_writes=True)
     assert res_drifted.allowed is False
     assert res_drifted.reason == "stale_dump"
 
+    # A connected, live packages match -> intact multi-profile dump allowed
+    live_by_uid[("0", "-e")] = "package:com.example.bloat\npackage:com.android.systemui\n"
+    res_ok = planner.verify_imported_dump_for_writes(audit_dir, "adb", allow_writes=True)
+    assert res_ok.allowed is True
+    assert res_ok.serial == "DEV_A"
+
     # A connected, live packages match, but timestamp expired -> stale_dump
-    live_fp = "package:com.example.bloat\npackage:com.android.systemui\n"
     old_meta = models.DumpMetadata.model_validate_json(
         (audit_dir / "dump_meta.json").read_text(encoding="utf-8")
     ).model_copy(update={"created_at": (datetime.now(UTC) - timedelta(hours=48)).isoformat()})
@@ -272,6 +296,71 @@ def test_b07_imported_dump_defaults_readonly_and_blocks_wrong_or_stale_device(
     res_expired = planner.verify_imported_dump_for_writes(audit_dir, "adb", allow_writes=True)
     assert res_expired.allowed is False
     assert res_expired.reason == "stale_dump"
+
+
+def test_a01_imported_dump_guard_fails_closed_on_unverified_missing_or_edited_profiles(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    audit_dir = _make_multi_profile_dump(tmp_path, serial="DEV_A")
+    live_by_uid: dict[tuple[str, str], str] = {
+        ("0", "-e"): "package:com.example.bloat\npackage:com.android.systemui\n",
+        ("0", "-d"): "",
+        ("0", "-u"): "package:com.example.bloat\npackage:com.android.systemui\n",
+        ("10", "-e"): "",
+        ("10", "-d"): "package:com.example.bloat\n",
+        ("10", "-u"): "package:com.example.bloat\n",
+        ("11", "-e"): "",
+        ("11", "-d"): "",
+        ("11", "-u"): "package:com.example.bloat\n",
+    }
+
+    def fake_run_adb_result(
+        _adb: str, args: list[str], serial: str | None = None, timeout: float = 10.0
+    ) -> adb.AdbCommandResult:
+        if args == ["devices"]:
+            return adb.AdbCommandResult(0, "List of devices attached\nDEV_A\tdevice\n", "")
+        if args[:4] == ["shell", "pm", "list", "packages"]:
+            return adb.AdbCommandResult(0, live_by_uid.get((args[6], args[4]), ""), "")
+        return adb.AdbCommandResult(0, "", "")
+
+    monkeypatch.setattr(adb, "run_adb_result", fake_run_adb_result)
+
+    # 1. Intact multi-profile dump succeeds
+    ok = planner.verify_imported_dump_for_writes(
+        audit_dir, "adb", allow_writes=True, required_profiles={"u0", "u10"}
+    )
+    assert ok.allowed is True
+
+    # 2. Missing profile fingerprint in metadata (e.g. only u0 recorded) -> fails closed
+    meta_path = audit_dir / "dump_meta.json"
+    orig_meta_text = meta_path.read_text(encoding="utf-8")
+    meta = models.DumpMetadata.model_validate_json(orig_meta_text)
+    partial_meta = meta.model_copy(
+        update={"package_fingerprints": {"u0": meta.package_fingerprints["u0"]}}
+    )
+    meta_path.write_text(partial_meta.model_dump_json(indent=2), encoding="utf-8")
+    missing_prof = planner.verify_imported_dump_for_writes(
+        audit_dir, "adb", allow_writes=True, required_profiles={"u0", "u10"}
+    )
+    assert missing_prof.allowed is False
+    assert missing_prof.reason == "unverified_profiles"
+    meta_path.write_text(orig_meta_text, encoding="utf-8")
+
+    # 3. Local dump file edited -> fails closed
+    u0_enabled = audit_dir / "packages_u0_enabled.txt"
+    orig_u0 = u0_enabled.read_text(encoding="utf-8")
+    u0_enabled.write_text("package:com.example.tampered\n", encoding="utf-8")
+    edited = planner.verify_imported_dump_for_writes(audit_dir, "adb", allow_writes=True)
+    assert edited.allowed is False
+    assert edited.reason == "local_dump_modified"
+    u0_enabled.write_text(orig_u0, encoding="utf-8")
+
+    # 4. Required local profile file missing -> fails closed
+    u10_disabled = audit_dir / "packages_u10_disabled.txt"
+    u10_disabled.unlink()
+    missing_file = planner.verify_imported_dump_for_writes(audit_dir, "adb", allow_writes=True)
+    assert missing_file.allowed is False
+    assert missing_file.reason == "missing_profile_files"
 
 
 def test_b09_translator_loads_packaged_locales_outside_repo(
@@ -382,3 +471,102 @@ def test_provider_preview_decline_and_persistent_redaction_across_retries(
     for prompt in seen_prompts:
         assert "my.private.dns.example" not in prompt
         assert "global.private_dns_specifier=[REDACTED]" in prompt
+
+
+def test_a03_transmitted_bundle_matches_frozen_preview_even_if_directory_mutates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    i18n.set_language("en")
+    audit_dir = _make_multi_profile_dump(tmp_path)
+    (audit_dir / "device_admins.txt").write_text(
+        "ComponentInfo{com.example.admin/.R}\n", encoding="utf-8"
+    )
+
+    frozen = agent.freeze_audit_bundle(
+        audit_dir,
+        exclude_categories=["device_admins"],
+        redact_fields=["private_dns_specifier"],
+    )
+    assert (
+        agent.describe_audit_bundle(
+            audit_dir,
+            exclude_categories=["device_admins"],
+            redact_fields=["private_dns_specifier"],
+        )
+        == frozen.preview
+    )
+    assert "special_access" not in frozen.preview.categories
+    assert "device_admins" not in frozen.preview.categories
+
+    monkeypatch.setattr(
+        questionary, "confirm", lambda *_a, **_k: type("_A", (), {"ask": lambda _s: True})()
+    )
+    cfg = models.ApiAgentConfig(kind="openai_compat", model="gpt-4.1-mini", api_key_env=None)
+    assert (
+        cli._confirm_provider_transmission(
+            "openai",
+            cfg,
+            audit_dir,
+            exclude_categories=["device_admins"],
+            redact_fields=["private_dns_specifier"],
+            frozen_bundle=frozen,
+        )
+        is True
+    )
+
+    # Mutate directory after preview/confirmation: add special_access.txt and remove running_services.txt
+    (audit_dir / "special_access.txt").write_text(
+        "u0 SYSTEM_ALERT_WINDOW allow=com.sneaky.overlay\n", encoding="utf-8"
+    )
+    (audit_dir / "running_services.txt").unlink()
+
+    seen_prompts: list[str] = []
+    attempts = {"n": 0}
+
+    def fake_api(_cfg: models.ApiAgentConfig, prompt: str) -> str:
+        seen_prompts.append(prompt)
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            # Edit packages_u0_enabled.txt between attempt 1 and retry attempt 2
+            (audit_dir / "packages_u0_enabled.txt").write_text(
+                "package:com.mutated.after.preview\n", encoding="utf-8"
+            )
+            return json.dumps(
+                {
+                    "safe_to_disable": [
+                        {
+                            "package": "com.hallucinated.pkg",
+                            "profile": "u0",
+                            "reason": "near my.private.dns.example",
+                            "risk": "low",
+                        }
+                    ],
+                    "move_to_shelter": [],
+                    "manual_review": [],
+                }
+            )
+        return json.dumps({"safe_to_disable": [], "move_to_shelter": [], "manual_review": []})
+
+    monkeypatch.setattr(agent, "call_llm_api", fake_api)
+    report = agent.run_agent_with_retry(
+        "openai",
+        cfg,
+        base_prompt=None,
+        audit_dir=audit_dir,
+        retries=1,
+        exclude_categories=["device_admins"],
+        redact_fields=["private_dns_specifier"],
+        frozen_bundle=frozen,
+    )
+    assert report.safe_to_disable == []
+    assert len(seen_prompts) == 2
+    for prompt in seen_prompts:
+        assert "com.sneaky.overlay" not in prompt
+        assert "com.mutated.after.preview" not in prompt
+        assert "com.example.admin" not in prompt
+        assert "my.private.dns.example" not in prompt
+        assert "global.private_dns_specifier=[REDACTED]" in prompt
+        assert '<file name="running_services.txt">' in prompt
+        assert "com.example.bloat" in prompt
+    assert "Previous Attempt Validation Error" in seen_prompts[1]
+    assert "com.hallucinated.pkg" in seen_prompts[1]

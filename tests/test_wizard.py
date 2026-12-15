@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -572,3 +574,103 @@ def test_config_resolution_priority_and_ignores_cwd_config(
         cli.main()
     assert exc.value.code == 1
     assert "does_not_exist.yml" in capsys.readouterr().out
+
+
+def test_a06_special_access_distinguishes_unreadable_queries_from_confirmed_none(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    responses: dict[str, adb.AdbCommandResult] = {
+        "shell cmd appops query-op --user 0 SYSTEM_ALERT_WINDOW allow": adb.AdbCommandResult(
+            -1, "", "Timed out", timed_out=True
+        ),
+        "shell cmd appops query-op --user 0 GET_USAGE_STATS allow": adb.AdbCommandResult(
+            1, "", "SecurityException: denied"
+        ),
+        "shell cmd appops query-op --user 0 REQUEST_INSTALL_PACKAGES allow": adb.AdbCommandResult(
+            0, "unexpected garbage line\n", ""
+        ),
+        "shell cmd appops query-op --user 10 SYSTEM_ALERT_WINDOW allow": adb.AdbCommandResult(
+            0, "", ""
+        ),
+        "shell cmd appops query-op --user 10 GET_USAGE_STATS allow": adb.AdbCommandResult(
+            0, "com.example.zeta\ncom.example.alpha\n", ""
+        ),
+        "shell cmd appops query-op --user 10 REQUEST_INSTALL_PACKAGES allow": adb.AdbCommandResult(
+            0, "Error: unknown op\n", ""
+        ),
+        "shell dumpsys device_policy": adb.AdbCommandResult(1, "", "Permission denial"),
+        "shell settings get secure enabled_accessibility_services": adb.AdbCommandResult(
+            0, "null\n", ""
+        ),
+        "shell settings get secure enabled_notification_listeners": adb.AdbCommandResult(
+            0, "null\n", ""
+        ),
+    }
+
+    monkeypatch.setattr(
+        adb,
+        "run_adb_result",
+        lambda _adb, args, serial=None, timeout=10.0: responses[" ".join(args)],
+    )
+
+    out_dir = tmp_path / "special"
+    out_dir.mkdir()
+    adb._dump_device_admins("adb", "DEV1", out_dir)
+    adb._dump_special_access("adb", "DEV1", ["0", "10"], out_dir)
+
+    assert (out_dir / "device_admins.txt").read_text(encoding="utf-8") == "<unreadable>\n"
+    special = (out_dir / "special_access.txt").read_text(encoding="utf-8")
+    assert "u0 SYSTEM_ALERT_WINDOW allow=<unreadable>" in special
+    assert "u0 GET_USAGE_STATS allow=<unreadable>" in special
+    assert "u0 REQUEST_INSTALL_PACKAGES allow=<unreadable>" in special
+    assert "u10 SYSTEM_ALERT_WINDOW allow=none" in special
+    assert "u10 GET_USAGE_STATS allow=com.example.alpha,com.example.zeta" in special
+    assert "u10 REQUEST_INSTALL_PACKAGES allow=<unreadable>" in special
+
+
+def test_a10_concurrent_live_audits_within_same_second_use_distinct_directories(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    i18n.set_language("en")
+    monkeypatch.chdir(tmp_path)
+
+    fixed_now = datetime(2026, 12, 15, 12, 0, 0, tzinfo=UTC)
+
+    class _FrozenDatetime:
+        @classmethod
+        def now(cls, tz: object = None) -> datetime:
+            return fixed_now
+
+    monkeypatch.setattr(adb, "datetime", _FrozenDatetime)
+
+    dir1 = adb.allocate_audit_dir(Path("audits"))
+    dir2 = adb.allocate_audit_dir(Path("audits"))
+    assert dir1 != dir2
+    assert dir1.is_dir() and dir2.is_dir()
+
+    def _fake_dump_run(
+        _adb: str, args: list[str], serial: str | None = None, timeout: float = 10.0
+    ) -> adb.AdbCommandResult:
+        cmd = " ".join(args)
+        if cmd == "shell pm list users":
+            return adb.AdbCommandResult(0, "UserInfo{0:Owner:13} running\n", "")
+        if cmd == "shell pm list packages -e --user 0":
+            pkg = "com.example.first" if serial == "DEV_ONE" else "com.example.second"
+            return adb.AdbCommandResult(0, f"package:{pkg}\n", "")
+        if cmd.startswith("shell settings get "):
+            return adb.AdbCommandResult(0, "null\n", "")
+        return adb.AdbCommandResult(0, "", "")
+
+    monkeypatch.setattr(adb, "run_adb_result", _fake_dump_run)
+    adb.dump_android_state("adb", "DEV_ONE", dir1)
+    adb.dump_android_state("adb", "DEV_TWO", dir2)
+
+    meta1 = json.loads((dir1 / "dump_meta.json").read_text(encoding="utf-8"))
+    meta2 = json.loads((dir2 / "dump_meta.json").read_text(encoding="utf-8"))
+    assert meta1["device_serial"] == "DEV_ONE"
+    assert meta2["device_serial"] == "DEV_TWO"
+    assert "com.example.first" in (dir1 / "packages_u0_enabled.txt").read_text(encoding="utf-8")
+    assert "com.example.second" in (dir2 / "packages_u0_enabled.txt").read_text(encoding="utf-8")
+    assert "com.example.second" not in (dir1 / "packages_u0_enabled.txt").read_text(
+        encoding="utf-8"
+    )

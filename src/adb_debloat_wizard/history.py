@@ -213,20 +213,57 @@ def _extract_report_findings(report: AuditReport) -> list[FindingSnapshot]:
     return items
 
 
-def _determine_profile_coverage(
-    audit_dir: Path, profile_label: str, inventory: ProfilePackageInventory | None
+def _load_dump_metadata(audit_dir: Path) -> DumpMetadata | None:
+    meta_path = audit_dir / "dump_meta.json"
+    if not meta_path.is_file():
+        return None
+    return DumpMetadata.model_validate_json(meta_path.read_text(encoding="utf-8"))
+
+
+def _coverage_with_all_required(
+    has_required_pkgs: bool,
+    has_partial_signals: bool,
+    recorded_quality: ProfileCoverage | None,
 ) -> ProfileCoverage:
-    required = ("enabled", "disabled", "all_uninstalled")
-    if all((audit_dir / f"packages_{profile_label}_{suffix}.txt").exists() for suffix in required):
+    if has_required_pkgs and recorded_quality in (None, "complete"):
         return "complete"
-    if any(
-        (audit_dir / f"packages_{profile_label}_{suffix}.txt").exists()
-        for suffix in (*required, "3rdparty")
-    ):
-        return "partial"
-    if inventory is not None and inventory.running_services:
+    if has_partial_signals or (has_required_pkgs and recorded_quality == "partial"):
         return "partial"
     return "unknown"
+
+
+def _inventory_signals(inventory: ProfilePackageInventory | None) -> tuple[bool, bool]:
+    if inventory is None:
+        return False, False
+    has_required = bool(inventory.enabled or inventory.disabled or inventory.all_uninstalled)
+    has_partial = bool(inventory.third_party or inventory.running_services)
+    return has_required, has_partial
+
+
+def _determine_profile_coverage(
+    audit_dir: Path,
+    profile_label: str,
+    inventory: ProfilePackageInventory | None,
+    dump_meta: DumpMetadata | None = None,
+) -> ProfileCoverage:
+    required = ("enabled", "disabled", "all_uninstalled")
+    recorded_quality = dump_meta.profile_coverage.get(profile_label) if dump_meta else None
+    has_all_required = all(
+        (audit_dir / f"packages_{profile_label}_{suffix}.txt").exists() for suffix in required
+    )
+    has_required_pkgs, has_partial_signals = _inventory_signals(inventory)
+    if has_all_required:
+        return _coverage_with_all_required(has_required_pkgs, has_partial_signals, recorded_quality)
+
+    has_any_pkg_file = any(
+        (audit_dir / f"packages_{profile_label}_{suffix}.txt").exists()
+        for suffix in (*required, "3rdparty")
+    )
+    if has_any_pkg_file:
+        if recorded_quality == "unknown" and not (has_required_pkgs or has_partial_signals):
+            return "unknown"
+        return "partial"
+    return "partial" if has_partial_signals else "unknown"
 
 
 def _package_state_from_inventory(package: str, inventory: ProfilePackageInventory) -> PackageState:
@@ -260,12 +297,16 @@ def _build_profile_packages(
     )
 
 
-def _resolve_captured_at(audit_dir: Path, captured_at: str | None, source: AuditSource) -> str:
+def _resolve_captured_at(
+    audit_dir: Path,
+    captured_at: str | None,
+    source: AuditSource,
+    dump_meta: DumpMetadata | None = None,
+) -> str:
     if captured_at is not None:
         return parse_iso_timestamp_strict(captured_at)
-    meta_path = audit_dir / "dump_meta.json"
-    if meta_path.exists():
-        meta = DumpMetadata.model_validate_json(meta_path.read_text(encoding="utf-8"))
+    meta = dump_meta if dump_meta is not None else _load_dump_metadata(audit_dir)
+    if meta is not None:
         return parse_iso_timestamp_strict(meta.created_at)
     if source == "import":
         raise ValueError(
@@ -342,7 +383,8 @@ def build_audit_snapshot(
     extra_findings: Sequence[FindingSnapshot] = (),
 ) -> AuditSnapshot:
     """Build an immutable AuditSnapshot from a dump directory and validated AuditReport."""
-    resolved_captured = _resolve_captured_at(audit_dir, captured_at, source)
+    dump_meta = _load_dump_metadata(audit_dir)
+    resolved_captured = _resolve_captured_at(audit_dir, captured_at, source, dump_meta=dump_meta)
     resolved_recorded = (
         parse_iso_timestamp_strict(recorded_at)
         if recorded_at is not None
@@ -366,7 +408,7 @@ def build_audit_snapshot(
     for pid in sorted(profile_ids):
         label = f"u{pid}"
         inventory = inventories.get(label)
-        coverage = _determine_profile_coverage(audit_dir, label, inventory)
+        coverage = _determine_profile_coverage(audit_dir, label, inventory, dump_meta=dump_meta)
         packages = _build_profile_packages(pid, inventory, findings_by_profile.get(pid, set()))
         profiles.append(ProfileSnapshot(profile_id=pid, coverage=coverage, packages=packages))
 

@@ -533,3 +533,173 @@ def test_a302_uninstall_fallback_batch_rechecks_each_item_independently(
     out = capsys.readouterr().out
     assert "SKIPPED fallback" in out
     assert "com.example.second" in out
+
+
+def test_a05_critical_packages_excluded_from_restriction_plan_and_operations(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    i18n.set_language("en")
+    _forbid_prompts(monkeypatch)
+
+    audit_dir = tmp_path / "dump"
+    audit_dir.mkdir(parents=True)
+    (audit_dir / "users_ids.txt").write_text("0\n", encoding="utf-8")
+    (audit_dir / "packages_u0_enabled.txt").write_text(
+        "package:com.android.systemui\npackage:com.example.social\n",
+        encoding="utf-8",
+    )
+    (audit_dir / "packages_u0_disabled.txt").write_text("", encoding="utf-8")
+    (audit_dir / "packages_u0_all_uninstalled.txt").write_text(
+        "package:com.android.systemui\npackage:com.example.social\n",
+        encoding="utf-8",
+    )
+
+    critical_item = models.PackageFinding(
+        package="com.android.systemui",
+        profile="u0",
+        reason="Should never be restricted",
+        risk="high",
+    )
+    social_item = models.PackageFinding(
+        package="com.example.social",
+        profile="u0",
+        reason="Background tracker",
+        risk="medium",
+    )
+    report = models.AuditReport(
+        safe_to_disable=[],
+        move_to_shelter=[critical_item, social_item],
+        manual_review=[],
+    )
+
+    from adb_debloat_wizard import planner
+
+    plan = planner.build_action_plan(report, audit_dir)
+    assert [i.package for i in plan.eligible_restrict] == ["com.example.social"]
+    assert [(i.package, reason) for i, reason in plan.skipped_restrict] == [
+        ("com.android.systemui", "critical_package")
+    ]
+
+    # Direct operation calls must also refuse critical packages with zero ADB writes
+    writes: list[list[str]] = []
+
+    def fake_run_adb_result(
+        _adb: str, args: list[str], serial: str | None = None, timeout: float = 10.0
+    ) -> adb.AdbCommandResult:
+        if args == ["devices"]:
+            return adb.AdbCommandResult(0, "List of devices attached\nDEV1\tdevice\n", "")
+        writes.append(args)
+        return adb.AdbCommandResult(0, "", "")
+
+    monkeypatch.setattr(adb, "run_adb_result", fake_run_adb_result)
+
+    restrict_res = operations.apply_restrict_packages(
+        "adb", "DEV1", [critical_item], tmp_path / "rec_restrict"
+    )
+    assert writes == []
+    assert restrict_res.recovery_path is None
+    assert [(r.item.package, r.status, r.detail) for r in restrict_res.results] == [
+        ("com.android.systemui", "skipped_policy", "critical_package")
+    ]
+    presentation.print_restrict_results(restrict_res)
+    assert "critical_package" in capsys.readouterr().out
+
+    disable_res = operations.apply_disable_packages(
+        "adb",
+        "DEV1",
+        [
+            models.SafePackageFinding(
+                package="com.android.systemui",
+                profile="u0",
+                reason="Critical component",
+                risk="low",
+            )
+        ],
+        tmp_path / "rec_disable",
+    )
+    assert writes == []
+    assert disable_res.recovery_path is None
+    assert [(r.item.package, r.status, r.detail) for r in disable_res.results] == [
+        ("com.android.systemui", "skipped_policy", "critical_package")
+    ]
+    presentation.print_disable_results(disable_res)
+    assert "critical_package" in capsys.readouterr().out
+
+
+def test_a04_private_dns_preflight_blocks_partial_unknown_and_reports_step2_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    i18n.set_language("en")
+    _forbid_prompts(monkeypatch)
+    private_dns_opt = next(opt for opt in adb.HARDENING_OPTIONS if opt.id == "private_dns_quad9")
+
+    # 1. Preflight with readable mode and unreadable specifier -> zero writes, no recovery file
+    writes: list[list[str]] = []
+    settings_state: dict[str, str | None] = {
+        "private_dns_mode": "opportunistic",
+        "private_dns_specifier": None,  # unreadable
+    }
+    fail_put: set[str] = set()
+
+    def fake_adb(
+        _adb: str, args: list[str], serial: str | None = None, timeout: float = 10.0
+    ) -> adb.AdbCommandResult:
+        if args == ["devices"]:
+            return adb.AdbCommandResult(0, "List of devices attached\nDEV1\tdevice\n", "")
+        if args[:3] == ["shell", "settings", "get"]:
+            key = args[4]
+            val = settings_state[key]
+            if val is None:
+                return adb.AdbCommandResult(1, "", "SecurityException: unreadable")
+            return adb.AdbCommandResult(0, f"{val}\n", "")
+        if args[:3] == ["shell", "settings", "put"]:
+            key, new_val = args[4], args[5]
+            writes.append(args)
+            if key in fail_put:
+                return adb.AdbCommandResult(1, "", "write failed")
+            settings_state[key] = new_val
+            return adb.AdbCommandResult(0, "", "")
+        if args[:3] == ["shell", "settings", "delete"]:
+            writes.append(args)
+            settings_state[args[4]] = "null"
+            return adb.AdbCommandResult(0, "", "")
+        return adb.AdbCommandResult(0, "", "")
+
+    monkeypatch.setattr(adb, "run_adb_result", fake_adb)
+
+    res_preflight = operations.apply_hardening_options(
+        "adb", "DEV1", [private_dns_opt], tmp_path / "rec_preflight"
+    )
+    assert writes == []
+    assert res_preflight.recovery_path is None
+    assert [r.status for r in res_preflight.results] == ["skipped_unknown", "skipped_unknown"]
+    assert "private_dns_specifier" in res_preflight.results[0].detail
+
+    # 2. Second-step failure: mode succeeds, specifier fails -> grouped durable recovery + warning
+    settings_state["private_dns_mode"] = "opportunistic"
+    settings_state["private_dns_specifier"] = "null"
+    fail_put.add("private_dns_specifier")
+
+    res_partial = operations.apply_hardening_options(
+        "adb", "DEV1", [private_dns_opt], tmp_path / "rec_partial"
+    )
+    assert res_partial.recovery_path is not None
+    assert res_partial.partial_options == ["private_dns_quad9"]
+    assert [r.status for r in res_partial.results] == ["set", "failed"]
+    presentation.print_hardening_results(res_partial)
+    out = capsys.readouterr().out
+    assert "private_dns_quad9" in out
+
+    rec = recovery.load_recovery_record(res_partial.recovery_path)
+    assert len(rec.entries) == 2
+    assert isinstance(rec.entries[0], models.SettingRollbackEntry)
+    assert isinstance(rec.entries[1], models.SettingRollbackEntry)
+    assert rec.entries[0].group_id is not None
+    assert rec.entries[0].group_id == rec.entries[1].group_id
+    assert rec.entries[0].status == "completed"
+    assert rec.entries[1].status == "failed"
+
+    # Rollback cleanly restores private_dns_mode to opportunistic
+    summary = recovery.execute_rollback_record("adb", rec, res_partial.recovery_path)
+    assert summary.is_complete is True
+    assert settings_state["private_dns_mode"] == "opportunistic"

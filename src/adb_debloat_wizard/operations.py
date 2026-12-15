@@ -6,6 +6,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal, cast
+from uuid import uuid4
 
 from adb_debloat_wizard.adb import (
     ADB_TIMEOUT_PACKAGE,
@@ -13,6 +14,7 @@ from adb_debloat_wizard.adb import (
     APPOPS_RESTRICT_OPS,
     DeviceTargetError,
     HardeningOption,
+    ReadState,
     is_system_package,
     read_appop_mode,
     read_package_enabled_override,
@@ -34,14 +36,14 @@ from adb_debloat_wizard.models import (
     StandbyBucketRollbackEntry,
     UninstallUserRollbackEntry,
 )
-from adb_debloat_wizard.planner import is_potentially_critical
+from adb_debloat_wizard.planner import check_package_policy_block, is_potentially_critical
 from adb_debloat_wizard.recovery import RecoveryJournal
 
 
 @dataclass(frozen=True, slots=True)
 class DisableItemResult:
     item: SafePackageFinding
-    status: Literal["disabled", "skipped_state", "failed", "uncertain"]
+    status: Literal["disabled", "skipped_state", "skipped_policy", "failed", "uncertain"]
     detail: str = ""
     previous_enabled_override: PackageEnabledOverride = "unknown"
     entry: RollbackEntry | None = None
@@ -79,7 +81,9 @@ class UninstallWorkflowResult:
 class RestrictItemResult:
     item: PackageFinding
     action: str
-    status: Literal["restricted", "skipped_state", "skipped_unknown", "failed", "uncertain"]
+    status: Literal[
+        "restricted", "skipped_state", "skipped_policy", "skipped_unknown", "failed", "uncertain"
+    ]
     detail: str = ""
     entry: RollbackEntry | None = None
 
@@ -100,7 +104,7 @@ class HardeningItemResult:
     namespace: SettingNamespace
     key: str
     value: str
-    status: Literal["set", "skipped_unknown", "failed", "uncertain"]
+    status: Literal["set", "skipped_unknown", "skipped_partial", "failed", "uncertain"]
     detail: str = ""
     entry: RollbackEntry | None = None
 
@@ -110,6 +114,7 @@ class HardeningWorkflowResult:
     journal: RecoveryJournal
     entries: list[RollbackEntry] = field(default_factory=list)
     results: list[HardeningItemResult] = field(default_factory=list)
+    partial_options: list[str] = field(default_factory=list)
 
     @property
     def recovery_path(self) -> Path | None:
@@ -131,6 +136,13 @@ def _disable_single_item(
     item: SafePackageFinding,
     journal: RecoveryJournal,
 ) -> tuple[DisableItemResult, tuple[SafePackageFinding, PackageEnabledOverride] | None]:
+    policy_block = check_package_policy_block(item.package)
+    if policy_block is not None:
+        return (
+            DisableItemResult(item=item, status="skipped_policy", detail=policy_block),
+            None,
+        )
+
     uid = item.profile.removeprefix("u")
     live_state = read_package_state(adb, serial, uid, item.package)
     if live_state.status != "value" or live_state.value != "enabled":
@@ -519,6 +531,18 @@ def apply_restrict_packages(
     workflow = RestrictWorkflowResult(journal=journal)
 
     for item in items:
+        policy_block = check_package_policy_block(item.package)
+        if policy_block is not None:
+            workflow.results.append(
+                RestrictItemResult(
+                    item=item,
+                    action="policy",
+                    status="skipped_policy",
+                    detail=policy_block,
+                )
+            )
+            continue
+
         uid = item.profile.removeprefix("u")
         live_state = read_package_state(adb, verified_serial, uid, item.package)
         if live_state.status != "value" or live_state.value != "enabled":
@@ -546,62 +570,139 @@ def apply_restrict_packages(
     return workflow
 
 
+def _preflight_hardening_option(
+    adb: str,
+    serial: str,
+    option: HardeningOption,
+) -> tuple[list[tuple[SettingNamespace, str, str, ReadState[str]]], tuple[str, str] | None]:
+    snapshots: list[tuple[SettingNamespace, str, str, ReadState[str]]] = []
+    first_unknown: tuple[str, str] | None = None
+    for namespace, key, value in option.settings:
+        prev = read_setting_state(adb, serial, namespace, key)
+        snapshots.append((namespace, key, value, prev))
+        if prev.status == "unknown" and first_unknown is None:
+            first_unknown = (f"{namespace}.{key}", prev.error or "unknown")
+    return snapshots, first_unknown
+
+
+def _record_skipped_unknown_option(
+    workflow: HardeningWorkflowResult,
+    snapshots: list[tuple[SettingNamespace, str, str, ReadState[str]]],
+    first_unknown: tuple[str, str],
+) -> None:
+    failed_key, failed_err = first_unknown
+    for namespace, key, value, prev in snapshots:
+        detail = (
+            prev.error or "unknown"
+            if prev.status == "unknown"
+            else f"dependent setting {failed_key} unreadable ({failed_err})"
+        )
+        workflow.results.append(
+            HardeningItemResult(
+                namespace=namespace,
+                key=key,
+                value=value,
+                status="skipped_unknown",
+                detail=detail,
+            )
+        )
+
+
+def _apply_single_setting_step(
+    adb: str,
+    journal: RecoveryJournal,
+    workflow: HardeningWorkflowResult,
+    setting: tuple[SettingNamespace, str, str, ReadState[str]],
+    group_id: str | None,
+) -> Literal["set", "failed", "uncertain"]:
+    namespace, key, value, prev = setting
+    prev_present = prev.status == "value"
+    prev_value = prev.value if prev_present else None
+    entry = journal.execute_entry(
+        adb,
+        SettingRollbackEntry(
+            namespace=namespace,
+            key=key,
+            previous_present=prev_present,
+            previous_value=prev_value,
+            intended_value=value,
+            group_id=group_id,
+        ),
+        ["shell", "settings", "put", namespace, key, value],
+        timeout=ADB_TIMEOUT_QUICK,
+    )
+    workflow.entries.append(entry)
+    status: Literal["set", "failed", "uncertain"] = (
+        "set"
+        if entry.status == "completed"
+        else ("failed" if entry.status == "failed" else "uncertain")
+    )
+    workflow.results.append(
+        HardeningItemResult(
+            namespace=namespace,
+            key=key,
+            value=value,
+            status=status,
+            detail=entry.error or entry.status,
+            entry=entry,
+        )
+    )
+    return status
+
+
+def _apply_single_hardening_option(
+    adb: str,
+    serial: str,
+    option: HardeningOption,
+    journal: RecoveryJournal,
+    workflow: HardeningWorkflowResult,
+) -> None:
+    snapshots, first_unknown = _preflight_hardening_option(adb, serial, option)
+    if first_unknown is not None:
+        _record_skipped_unknown_option(workflow, snapshots, first_unknown)
+        return
+
+    group_id = f"{option.id}:{uuid4().hex[:8]}" if len(snapshots) > 1 else None
+    applied_any = False
+    abort_reason: str | None = None
+
+    for setting in snapshots:
+        namespace, key, value, _ = setting
+        if abort_reason is not None:
+            workflow.results.append(
+                HardeningItemResult(
+                    namespace=namespace,
+                    key=key,
+                    value=value,
+                    status="skipped_partial",
+                    detail=abort_reason,
+                )
+            )
+            continue
+
+        status = _apply_single_setting_step(adb, journal, workflow, setting, group_id)
+        if status in ("set", "uncertain"):
+            applied_any = True
+        if status != "set":
+            abort_reason = f"prior setting {namespace}.{key} ended {status}"
+
+    if abort_reason is not None and applied_any and len(snapshots) > 1:
+        workflow.partial_options.append(option.id)
+
+
 def apply_hardening_options(
     adb: str,
     serial: str,
     options: Sequence[HardeningOption],
     recovery_dir: Path,
 ) -> HardeningWorkflowResult:
-    """Apply selected privacy hardening settings with durable pre-write snapshots."""
+    """Apply selected privacy hardening settings with preflight checks and durable snapshots."""
     verified_serial = require_adb_device(adb, serial)
     journal = RecoveryJournal(recovery_dir, verified_serial)
     workflow = HardeningWorkflowResult(journal=journal)
 
     for option in options:
-        for namespace, key, value in option.settings:
-            prev = read_setting_state(adb, verified_serial, namespace, key)
-            if prev.status == "unknown":
-                workflow.results.append(
-                    HardeningItemResult(
-                        namespace=namespace,
-                        key=key,
-                        value=value,
-                        status="skipped_unknown",
-                        detail=prev.error or "unknown",
-                    )
-                )
-                continue
-
-            prev_present = prev.status == "value"
-            prev_value = prev.value if prev_present else None
-            entry = journal.execute_entry(
-                adb,
-                SettingRollbackEntry(
-                    namespace=namespace,
-                    key=key,
-                    previous_present=prev_present,
-                    previous_value=prev_value,
-                    intended_value=value,
-                ),
-                ["shell", "settings", "put", namespace, key, value],
-                timeout=ADB_TIMEOUT_QUICK,
-            )
-            workflow.entries.append(entry)
-            status: Literal["set", "failed", "uncertain"] = (
-                "set"
-                if entry.status == "completed"
-                else ("failed" if entry.status == "failed" else "uncertain")
-            )
-            workflow.results.append(
-                HardeningItemResult(
-                    namespace=namespace,
-                    key=key,
-                    value=value,
-                    status=status,
-                    detail=entry.error or entry.status,
-                    entry=entry,
-                )
-            )
+        _apply_single_hardening_option(adb, verified_serial, option, journal, workflow)
 
     return workflow
 

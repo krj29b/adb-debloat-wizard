@@ -12,7 +12,7 @@ from pathlib import Path
 
 import httpx
 import pytest
-from scripts import check_release, release_manifest
+from scripts import check_release, release_manifest, run_storage_compat
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -399,3 +399,42 @@ def test_standalone_wizard_launcher_from_empty_dir(tmp_path: Path) -> None:
 
     # JSON output sanity for check_release helper
     assert json.loads(json.dumps({"ok": True})) == {"ok": True}
+
+
+def test_release_workflow_and_compat_runner_guards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    workflow_text = (REPO_ROOT / ".github" / "workflows" / "release.yml").read_text(
+        encoding="utf-8"
+    )
+    assert "uv pip download" not in workflow_text
+    assert "uv run --frozen python scripts/run_storage_compat.py" in workflow_text
+    assert (
+        "shell: python\n        run: |\n          import json, os, subprocess" not in workflow_text
+    )
+
+    seen_cmds: list[list[str]] = []
+    seen_envs: list[dict[str, str]] = []
+
+    def fake_run(
+        cmd: list[str], *, env: dict[str, str], check: bool
+    ) -> subprocess.CompletedProcess[str]:
+        assert check is True
+        seen_cmds.append(cmd)
+        seen_envs.append(env)
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(run_storage_compat.subprocess, "run", fake_run)
+    out_file = tmp_path / "compat" / "summary-ubuntu-latest.json"
+    rc = run_storage_compat.main(["--os", "ubuntu-latest", "--output", str(out_file)])
+    assert rc == 0
+    assert seen_cmds == [[sys.executable, "-m", "pytest", *run_storage_compat.COMPAT_SUITES]]
+    assert seen_envs[0]["ADB_DEBLOAT_WIZARD_DATA_DIR"].endswith("data")
+    assert seen_envs[0]["ADB_DEBLOAT_WIZARD_KEY_PATH"].endswith("installation.key")
+
+    summary = json.loads(out_file.read_text(encoding="utf-8"))
+    assert summary["os"] == "ubuntu-latest"
+    assert summary["status"] == "passed"
+    assert summary["suites"] == list(run_storage_compat.COMPAT_SUITES)
+    assert isinstance(summary["sqlite_schema_version"], int)
+    assert isinstance(summary["recovery_schema_version"], int)

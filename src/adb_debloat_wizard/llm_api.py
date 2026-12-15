@@ -19,12 +19,24 @@ DEFAULT_BASE_URLS: dict[str, str] = {
 ANTHROPIC_VERSION = "2023-06-01"
 
 
+class ProviderError(RuntimeError):
+    """Base error for LLM provider failures (distinct from report schema validation errors)."""
+
+
+class ProviderConfigError(ProviderError):
+    """Non-retryable provider configuration, credential, or request-rejection error."""
+
+
+class TransientProviderError(ProviderError):
+    """Retryable network, timeout, rate-limit, or temporary provider runtime error."""
+
+
 def _resolve_api_key(agent: ApiAgentConfig) -> str | None:
     if not agent.api_key_env:
         return None
     key = os.environ.get(agent.api_key_env, "").strip()
     if not key:
-        raise RuntimeError(t("errors.missing_api_key", env_var=agent.api_key_env))
+        raise ProviderConfigError(t("errors.missing_api_key", env_var=agent.api_key_env))
     return key
 
 
@@ -48,11 +60,14 @@ def _post_json(
             resp = client.post(url, headers=headers, json=payload)
     except httpx.HTTPError as exc:
         msg = _sanitize_error_text(str(exc), api_key)
-        raise RuntimeError(t("errors.api_network_error", error=msg)) from exc
+        raise TransientProviderError(t("errors.api_network_error", error=msg)) from exc
 
     if resp.status_code >= 400:
         body = _sanitize_error_text(resp.text, api_key)
-        raise RuntimeError(t("errors.api_http_error", status=resp.status_code, body=body))
+        err_msg = t("errors.api_http_error", status=resp.status_code, body=body)
+        if resp.status_code == 429 or resp.status_code >= 500:
+            raise TransientProviderError(err_msg)
+        raise ProviderConfigError(err_msg)
 
     data: object = resp.json()
     if not isinstance(data, dict):

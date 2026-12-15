@@ -148,40 +148,10 @@ jobs:
         run: uv sync --frozen --group dev
 
       - name: Run storage and recovery compatibility suite
-        shell: python
-        run: |
-          import json, os, subprocess, tempfile
-          from pathlib import Path
-
-          with tempfile.TemporaryDirectory() as tmp:
-              tmp_path = Path(tmp)
-              env = dict(os.environ)
-              env["ADB_DEBLOAT_WIZARD_DATA_DIR"] = str(tmp_path / "data")
-              env["ADB_DEBLOAT_WIZARD_KEY_PATH"] = str(tmp_path / "keys" / "installation.key")
-              tests = [
-                  "tests/test_storage_compat.py",
-                  "tests/test_storage_core.py",
-                  "tests/test_history_cli.py",
-                  "tests/test_recovery.py",
-              ]
-              subprocess.run(["uv", "run", "--frozen", "pytest", *tests], env=env, check=True)
-
-              from adb_debloat_wizard import RECOVERY_SCHEMA_VERSION, __version__
-              from adb_debloat_wizard.storage import CURRENT_SCHEMA_VERSION
-
-              summary = {
-                  "os": "${{ matrix.os }}",
-                  "app_version": __version__,
-                  "sqlite_schema_version": CURRENT_SCHEMA_VERSION,
-                  "recovery_schema_version": RECOVERY_SCHEMA_VERSION,
-                  "suites": tests,
-                  "status": "passed",
-              }
-              out_dir = Path("compat-evidence")
-              out_dir.mkdir(exist_ok=True)
-              (out_dir / "summary-${{ matrix.os }}.json").write_text(
-                  json.dumps(summary, indent=2) + "\n", encoding="utf-8"
-              )
+        run: >-
+          uv run --frozen python scripts/run_storage_compat.py
+          --os "${{ matrix.os }}"
+          --output "compat-evidence/summary-${{ matrix.os }}.json"
 
       - name: Upload sanitized compatibility summary
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

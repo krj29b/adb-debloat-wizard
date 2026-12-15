@@ -123,7 +123,16 @@ def print_planned_hardening(options: Sequence[HardeningOption]) -> None:
 
 def print_disable_results(result: DisableWorkflowResult) -> None:
     for res in result.results:
-        if res.status == "skipped_state":
+        if res.status == "skipped_policy":
+            console.print(
+                t(
+                    "step6.skipped_policy",
+                    profile=res.item.profile,
+                    package=res.item.package,
+                    reason=res.detail,
+                )
+            )
+        elif res.status == "skipped_state":
             console.print(
                 t(
                     "step6.skipped_state",
@@ -209,7 +218,16 @@ def print_uninstall_results(results: Sequence[UninstallItemResult]) -> None:
 
 def print_restrict_results(result: RestrictWorkflowResult) -> None:
     for res in result.results:
-        if res.status == "skipped_state":
+        if res.status == "skipped_policy":
+            console.print(
+                t(
+                    "restrict.skipped_policy",
+                    profile=res.item.profile,
+                    package=res.item.package,
+                    reason=res.detail,
+                )
+            )
+        elif res.status == "skipped_state":
             console.print(
                 t(
                     "step6.skipped_state",
@@ -259,6 +277,15 @@ def print_hardening_results(result: HardeningWorkflowResult) -> None:
                     error=res.detail,
                 )
             )
+        elif res.status == "skipped_partial":
+            console.print(
+                t(
+                    "harden.skipped_partial",
+                    namespace=res.namespace,
+                    key=res.key,
+                    reason=res.detail,
+                )
+            )
         elif res.status == "set":
             console.print(t("harden.ok", namespace=res.namespace, key=res.key, value=res.value))
         else:
@@ -270,6 +297,8 @@ def print_hardening_results(result: HardeningWorkflowResult) -> None:
                     error=res.detail,
                 )
             )
+    if result.partial_options:
+        console.print(t("harden.partial_warning", options=", ".join(result.partial_options)))
 
 
 def _entry_label(entry: RollbackEntry) -> tuple[str, str]:
@@ -623,6 +652,14 @@ def print_db_check(report: DatabaseCheckReport) -> None:
             )
         )
     )
+    if report.schema_status != "valid" or report.schema_errors:
+        console.print(
+            t(
+                "db.schema_issue",
+                status=report.schema_status,
+                details="; ".join(report.schema_errors) or report.schema_status,
+            )
+        )
 
 
 def print_prune_preview(preview: PrunePreview, *, cutoff: str | None, dry_run: bool) -> None:

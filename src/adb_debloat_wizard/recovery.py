@@ -2,8 +2,13 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import sys
+import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -71,6 +76,102 @@ _LEGACY_TOP_KEYS = frozenset({"created_at", "device_serial", "entries"})
 _LEGACY_ENTRY_KEYS = frozenset(
     {"action", "package", "profile", "op", "namespace", "key", "previous_value"}
 )
+
+
+class RecoveryConcurrencyError(RuntimeError):
+    """Base error for concurrent access or stale-revision conflicts on recovery journals."""
+
+
+class RecoveryLockError(RecoveryConcurrencyError):
+    """Raised when an exclusive recovery journal lock is already held."""
+
+
+class StaleRecoveryRecordError(RecoveryConcurrencyError):
+    """Raised when the recovery journal on disk changed since it was loaded or confirmed."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        current_record: RollbackRecord | None = None,
+        current_digest: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.current_record = current_record
+        self.current_digest = current_digest
+
+
+_ACTIVE_LOCKS_GUARD = threading.Lock()
+_ACTIVE_LOCKS: set[Path] = set()
+
+
+def compute_recovery_file_digest(path: Path) -> str:
+    """Return the SHA-256 hex digest of a recovery journal file on disk."""
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _acquire_os_lock(fd: int, path: Path) -> None:
+    if sys.platform == "win32":
+        import msvcrt
+
+        try:
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        except OSError as exc:
+            raise RecoveryLockError(
+                f"Recovery journal is locked by another operation: {path}"
+            ) from exc
+        return
+
+    import fcntl
+
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as exc:
+        raise RecoveryLockError(f"Recovery journal is locked by another operation: {path}") from exc
+
+
+def _release_os_lock(fd: int) -> None:
+    if sys.platform == "win32":
+        import msvcrt
+
+        try:
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        except OSError:
+            return
+        return
+
+    import fcntl
+
+    try:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+    except OSError:
+        return
+
+
+@contextmanager
+def recovery_journal_lock(path: Path) -> Iterator[None]:
+    """Acquire an exclusive non-blocking process+OS lock for a recovery journal path."""
+    resolved = path.resolve()
+    with _ACTIVE_LOCKS_GUARD:
+        if resolved in _ACTIVE_LOCKS:
+            raise RecoveryLockError(f"Recovery journal is locked by another operation: {path}")
+        _ACTIVE_LOCKS.add(resolved)
+
+    lock_path = path.with_name(f"{path.name}.lock")
+    fd: int | None = None
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        _acquire_os_lock(fd, path)
+        yield
+    finally:
+        if fd is not None:
+            _release_os_lock(fd)
+            os.close(fd)
+        with _ACTIVE_LOCKS_GUARD:
+            _ACTIVE_LOCKS.discard(resolved)
 
 
 @dataclass(frozen=True, slots=True)
@@ -161,10 +262,13 @@ def create_transaction_file(
             entries=[],
         )
         try:
-            with path.open("x", encoding="utf-8") as fh:
-                fh.write(record.model_dump_json(indent=2))
+            payload = record.model_dump_json(indent=2)
+            payload_bytes = payload.encode("utf-8")
+            with path.open("xb") as fh:
+                fh.write(payload_bytes)
                 fh.flush()
                 os.fsync(fh.fileno())
+            record._loaded_file_digest = hashlib.sha256(payload_bytes).hexdigest()
             return path, record
         except FileExistsError:
             continue
@@ -172,23 +276,82 @@ def create_transaction_file(
     raise RuntimeError("Failed to allocate unique recovery transaction file")
 
 
-def save_record_atomic(path: Path, record: RollbackRecord) -> None:
-    """Validate serialized replacement, preserve legacy v1 files, and write atomically."""
-    payload = record.model_dump_json(indent=2)
-    RollbackRecord.model_validate_json(payload)
-    _preserve_legacy_v1_backup(path)
+def _try_load_current_record(path: Path) -> RollbackRecord | None:
+    try:
+        return load_recovery_record(path)
+    except (OSError, ValueError):
+        return None
 
+
+def _verify_record_freshness(
+    path: Path,
+    record: RollbackRecord,
+    expected_digest: str | None,
+    *,
+    check_content_if_untracked: bool = False,
+) -> None:
+    if not path.is_file():
+        return
+    target_digest = expected_digest if expected_digest is not None else record._loaded_file_digest
+    if target_digest is not None:
+        actual_digest = compute_recovery_file_digest(path)
+        if actual_digest != target_digest:
+            raise StaleRecoveryRecordError(
+                f"Recovery journal changed on disk before write: {path}",
+                current_record=_try_load_current_record(path),
+                current_digest=actual_digest,
+            )
+        return
+    if check_content_if_untracked:
+        actual_digest = compute_recovery_file_digest(path)
+        disk_record = _try_load_current_record(path)
+        if disk_record is None or disk_record.model_dump() != record.model_dump():
+            raise StaleRecoveryRecordError(
+                f"Recovery journal does not match current file on disk: {path}",
+                current_record=disk_record,
+                current_digest=actual_digest,
+            )
+
+
+def _write_atomic_replacement(path: Path, payload: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = path.with_name(f".{path.name}.{uuid4().hex[:8]}.tmp")
+    payload_bytes = payload.encode("utf-8")
     try:
-        with tmp_path.open("x", encoding="utf-8") as fh:
-            fh.write(payload)
+        with tmp_path.open("xb") as fh:
+            fh.write(payload_bytes)
             fh.flush()
             os.fsync(fh.fileno())
         tmp_path.replace(path)
     except BaseException:
         tmp_path.unlink(missing_ok=True)
         raise
+
+
+def save_record_atomic(
+    path: Path,
+    record: RollbackRecord,
+    *,
+    expected_digest: str | None = None,
+    _lock_held: bool = False,
+) -> str:
+    """Validate serialized replacement, preserve legacy v1 files, and write atomically."""
+    payload = record.model_dump_json(indent=2)
+    RollbackRecord.model_validate_json(payload)
+
+    if not _lock_held:
+        with recovery_journal_lock(path):
+            return save_record_atomic(
+                path, record, expected_digest=expected_digest, _lock_held=True
+            )
+
+    if expected_digest is not None:
+        _verify_record_freshness(path, record, expected_digest)
+    _preserve_legacy_v1_backup(path)
+    _write_atomic_replacement(path, payload)
+    new_digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()
+    record._loaded_file_digest = new_digest
+    return new_digest
 
 
 def _require_nonempty_str(entry: dict[str, Any], key: str) -> str:
@@ -309,13 +472,18 @@ def migrate_legacy_rollback_dict(raw: dict[str, Any]) -> dict[str, Any]:
 
 def load_recovery_record(path: Path) -> RollbackRecord:
     """Load and strictly validate an entire recovery file before any ADB operation."""
-    raw: object = json.loads(path.read_text(encoding="utf-8"))
+    raw_bytes = path.read_bytes()
+    digest = hashlib.sha256(raw_bytes).hexdigest()
+    raw: object = json.loads(raw_bytes.decode("utf-8"))
     if not isinstance(raw, dict):
         raise ValueError("Rollback file must contain a JSON object")
     if "schema_version" in raw:
-        return RollbackRecord.model_validate(raw)
-    migrated = migrate_legacy_rollback_dict(raw)
-    return RollbackRecord.model_validate(migrated)
+        record = RollbackRecord.model_validate(raw)
+    else:
+        migrated = migrate_legacy_rollback_dict(raw)
+        record = RollbackRecord.model_validate(migrated)
+    record._loaded_file_digest = digest
+    return record
 
 
 def _observe_enabled_override(
@@ -481,7 +649,14 @@ def _reconcile_entry(adb: str, serial: str, entry: RollbackEntry, error_hint: st
     entry.error = error_hint or _uncertain_reason(obs, detail)
 
 
-def reconcile_record(adb: str, serial: str, record: RollbackRecord, path: Path) -> RollbackRecord:
+def reconcile_record(
+    adb: str,
+    serial: str,
+    record: RollbackRecord,
+    path: Path,
+    *,
+    _lock_held: bool = False,
+) -> RollbackRecord:
     """Reconcile any pending or uncertain forward entries against live device state."""
     changed = False
     for entry in record.entries:
@@ -490,7 +665,7 @@ def reconcile_record(adb: str, serial: str, record: RollbackRecord, path: Path) 
         changed = True
         _reconcile_entry(adb, serial, entry, entry.error)
     if changed:
-        save_record_atomic(path, record)
+        save_record_atomic(path, record, _lock_held=_lock_held)
     return record
 
 
@@ -517,19 +692,23 @@ class RecoveryJournal:
     ) -> RollbackEntry:
         """Persist pending entry, run ADB write, reconcile live state, and persist outcome."""
         path, record = self.ensure_initialized()
-        entry.status = "pending"
-        entry.error = None
-        record.entries.append(entry)
-        save_record_atomic(path, record)
+        with recovery_journal_lock(path):
+            expected_digest = record._loaded_file_digest
+            if expected_digest is not None:
+                _verify_record_freshness(path, record, expected_digest)
+            entry.status = "pending"
+            entry.error = None
+            record.entries.append(entry)
+            save_record_atomic(path, record, expected_digest=expected_digest, _lock_held=True)
 
-        error_hint: str | None = None
-        try:
-            run_adb(adb, write_args, serial=self.device_serial, timeout=timeout)
-        except (AdbTimeoutError, RuntimeError) as exc:
-            error_hint = str(exc)
+            error_hint: str | None = None
+            try:
+                run_adb(adb, write_args, serial=self.device_serial, timeout=timeout)
+            except (AdbTimeoutError, RuntimeError) as exc:
+                error_hint = str(exc)
 
-        _reconcile_entry(adb, self.device_serial, entry, error_hint)
-        save_record_atomic(path, record)
+            _reconcile_entry(adb, self.device_serial, entry, error_hint)
+            save_record_atomic(path, record, _lock_held=True)
         return entry
 
 
@@ -768,7 +947,7 @@ def _persist_verified_step_checkpoint(
         f"Restore step {completed_steps}/{total_steps} verified; "
         f"step {completed_steps + 1}/{total_steps} pending"
     )
-    save_record_atomic(path, record)
+    save_record_atomic(path, record, _lock_held=True)
 
 
 def _run_single_restore_step(
@@ -820,7 +999,7 @@ def _persist_in_progress_checkpoint(
         in_progress_step=step_idx,
     )
     entry.error = f"Restore step {step_idx + 1}/{total_steps} in progress"
-    save_record_atomic(path, record)
+    save_record_atomic(path, record, _lock_held=True)
 
 
 def _execute_restore_steps(
@@ -848,7 +1027,7 @@ def _execute_restore_steps(
             cmd_out = " | ".join(outs) or entry.action
             detail = f"{cmd_out} ({post_detail})" if _is_effective_only_package(entry) else cmd_out
             _mark_restored(entry, summary, detail)
-            save_record_atomic(path, record)
+            save_record_atomic(path, record, _lock_held=True)
             return
         if step_idx < total_steps - 1 and post_obs == "matches_intermediate":
             _persist_verified_step_checkpoint(entry, record, path, step_idx + 1, total_steps)
@@ -857,7 +1036,7 @@ def _execute_restore_steps(
         _handle_step_failure(
             entry, summary, step_idx, total_steps, post_obs, post_detail, cmd_error
         )
-        save_record_atomic(path, record)
+        save_record_atomic(path, record, _lock_held=True)
         return
 
 
@@ -881,48 +1060,61 @@ def _restore_entry(
 
     if decision == "already_restored":
         _mark_restored(entry, summary, msg)
-        save_record_atomic(path, record)
+        save_record_atomic(path, record, _lock_held=True)
         return
     if decision == "conflict":
         _mark_rollback_conflict(entry, summary, msg)
-        save_record_atomic(path, record)
+        save_record_atomic(path, record, _lock_held=True)
         return
     if decision == "uncertain":
         _mark_rollback_uncertain(entry, summary, msg)
-        save_record_atomic(path, record)
+        save_record_atomic(path, record, _lock_held=True)
         return
 
     assert start_step is not None
     _execute_restore_steps(adb, serial, entry, record, path, summary, start_step, commands)
 
 
-def execute_rollback_record(adb: str, record: RollbackRecord, path: Path) -> RollbackSummary:
-    """Verify target device, reconcile pending entries, and restore completed entries."""
-    serial = require_adb_device(adb, record.device_serial)
-    reconcile_record(adb, serial, record, path)
+def execute_rollback_record(
+    adb: str,
+    record: RollbackRecord,
+    path: Path,
+    *,
+    expected_digest: str | None = None,
+) -> RollbackSummary:
+    """Lock journal, verify freshness, verify target device, reconcile, and restore entries."""
+    with recovery_journal_lock(path):
+        _verify_record_freshness(
+            path,
+            record,
+            expected_digest,
+            check_content_if_untracked=True,
+        )
+        serial = require_adb_device(adb, record.device_serial)
+        reconcile_record(adb, serial, record, path, _lock_held=True)
 
-    summary = RollbackSummary()
-    for entry in reversed(record.entries):
-        if entry.status in ("failed", "rolled_back"):
-            summary.skipped_unapplied += 1
-            summary.outcomes.append(
-                RollbackOutcome(entry=entry, outcome="skipped_unapplied", detail=entry.status)
-            )
-            continue
-        if entry.status not in ("completed", "conflict") and entry.restore_checkpoint is None:
-            summary.skipped_uncertain += 1
-            summary.outcomes.append(
-                RollbackOutcome(
-                    entry=entry,
-                    outcome="skipped_uncertain",
-                    detail=entry.error or entry.status,
+        summary = RollbackSummary()
+        for entry in reversed(record.entries):
+            if entry.status in ("failed", "rolled_back"):
+                summary.skipped_unapplied += 1
+                summary.outcomes.append(
+                    RollbackOutcome(entry=entry, outcome="skipped_unapplied", detail=entry.status)
                 )
-            )
-            continue
+                continue
+            if entry.status not in ("completed", "conflict") and entry.restore_checkpoint is None:
+                summary.skipped_uncertain += 1
+                summary.outcomes.append(
+                    RollbackOutcome(
+                        entry=entry,
+                        outcome="skipped_uncertain",
+                        detail=entry.error or entry.status,
+                    )
+                )
+                continue
 
-        _restore_entry(adb, serial, entry, record, path, summary)
+            _restore_entry(adb, serial, entry, record, path, summary)
 
-    return summary
+        return summary
 
 
 def summarize_record_actions(record: RollbackRecord) -> dict[str, int]:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import getpass
 import os
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -11,6 +12,7 @@ from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 from uuid import uuid4
 
 DEFAULT_BUSY_TIMEOUT_MS = 5000
@@ -54,6 +56,64 @@ class AmbiguousIdError(StorageError):
     """Raised when an ID prefix matches multiple records."""
 
 
+_V1_EXPECTED_TABLES: dict[str, frozenset[str]] = {
+    "devices": frozenset({"device_id", "serial_hmac", "alias", "created_at"}),
+    "audits": frozenset(
+        {
+            "audit_id",
+            "device_id",
+            "captured_at",
+            "recorded_at",
+            "source",
+            "import_digest",
+            "wizard_version",
+            "android_version",
+            "build_fingerprint",
+            "provider",
+            "model",
+            "prompt_template_hash",
+        }
+    ),
+    "profiles": frozenset({"audit_id", "profile_id", "coverage"}),
+    "packages": frozenset(
+        {
+            "audit_id",
+            "profile_id",
+            "package",
+            "state",
+            "enabled_override",
+            "version_code",
+            "version_name",
+        }
+    ),
+    "findings": frozenset({"audit_id", "profile_id", "package", "category", "risk", "reason"}),
+}
+
+_V2_EXPECTED_TABLES: dict[str, frozenset[str]] = {
+    **_V1_EXPECTED_TABLES,
+    "recovery_index": frozenset(
+        {
+            "journal_id",
+            "device_id",
+            "audit_id",
+            "source_path",
+            "source_digest",
+            "last_observed_status",
+            "entry_count",
+            "source_missing",
+            "sync_time",
+        }
+    ),
+}
+
+EXPECTED_SCHEMA_BY_VERSION: dict[int, dict[str, frozenset[str]]] = {
+    1: _V1_EXPECTED_TABLES,
+    2: _V2_EXPECTED_TABLES,
+}
+
+type SchemaHealthStatus = Literal["valid", "uninitialized", "unrelated", "invalid_schema"]
+
+
 @dataclass(frozen=True, slots=True)
 class DatabaseCheckReport:
     """Result of checking a SQLite history database without mutating it."""
@@ -67,10 +127,17 @@ class DatabaseCheckReport:
     device_count: int
     audit_count: int
     key_present: bool
+    schema_status: SchemaHealthStatus = "valid"
+    schema_errors: tuple[str, ...] = ()
 
     @property
     def ok(self) -> bool:
-        return self.integrity_ok and self.foreign_key_violations == 0
+        return (
+            self.integrity_ok
+            and self.foreign_key_violations == 0
+            and self.schema_status == "valid"
+            and not self.schema_errors
+        )
 
 
 def _windows_local_appdata() -> Path:
@@ -461,6 +528,59 @@ def _existing_tables(conn: sqlite3.Connection) -> set[str]:
     return {str(row[0]) for row in rows}
 
 
+def _missing_columns_for_table(
+    conn: sqlite3.Connection, table: str, required_cols: frozenset[str]
+) -> list[str]:
+    rows = conn.execute(f'PRAGMA table_info("{table}")').fetchall()
+    present_cols = {str(row[1]) for row in rows}
+    return sorted(required_cols - present_cols)
+
+
+def _check_expected_tables_and_columns(
+    conn: sqlite3.Connection,
+    schema_version: int,
+    user_tables: set[str],
+    expected: dict[str, frozenset[str]],
+) -> tuple[SchemaHealthStatus, tuple[str, ...]]:
+    errors: list[str] = []
+    for table, required_cols in expected.items():
+        if table not in user_tables:
+            errors.append(f"Missing required table '{table}' for schema v{schema_version}.")
+            continue
+        missing_cols = _missing_columns_for_table(conn, table, required_cols)
+        if missing_cols:
+            errors.append(f"Table '{table}' missing required columns: {missing_cols}.")
+    if errors:
+        return "invalid_schema", tuple(errors)
+    return "valid", ()
+
+
+def _validate_schema_structure(
+    conn: sqlite3.Connection,
+    schema_version: int,
+    tables: set[str],
+) -> tuple[SchemaHealthStatus, tuple[str, ...]]:
+    user_tables = {name for name in tables if not name.startswith("sqlite_")}
+    if schema_version == 0:
+        if not user_tables:
+            return "uninitialized", (
+                "Database schema is uninitialized (user_version=0, no tables).",
+            )
+        return "unrelated", (
+            f"Unrelated SQLite database (user_version=0, unexpected tables: {sorted(user_tables)}).",
+        )
+
+    expected = EXPECTED_SCHEMA_BY_VERSION.get(schema_version)
+    if expected is None:
+        return "invalid_schema", (f"Unsupported schema version: {schema_version}.",)
+
+    if not any(name in user_tables for name in expected):
+        return "unrelated", (
+            f"Unrelated SQLite database (no application tables for schema v{schema_version}).",
+        )
+    return _check_expected_tables_and_columns(conn, schema_version, user_tables, expected)
+
+
 def check_database(
     db_path: Path,
     *,
@@ -468,7 +588,7 @@ def check_database(
     expected_max_version: int = CURRENT_SCHEMA_VERSION,
     busy_timeout_ms: int = DEFAULT_BUSY_TIMEOUT_MS,
 ) -> DatabaseCheckReport:
-    """Run read-only integrity, schema version, and foreign-key checks on a database."""
+    """Run read-only integrity, schema-structure, and foreign-key checks on a database."""
     resolved_key = resolve_key_path(key_path)
     with closing(connect_read_only(db_path, busy_timeout_ms=busy_timeout_ms)) as conn:
         try:
@@ -485,6 +605,7 @@ def check_database(
             integrity_ok = messages == ("ok",)
             fk_rows = conn.execute("PRAGMA foreign_key_check").fetchall()
             tables = _existing_tables(conn)
+            schema_status, schema_errors = _validate_schema_structure(conn, schema_version, tables)
             device_count = (
                 int(conn.execute("SELECT COUNT(*) FROM devices").fetchone()[0])
                 if "devices" in tables
@@ -508,6 +629,8 @@ def check_database(
         device_count=device_count,
         audit_count=audit_count,
         key_present=resolved_key.exists(),
+        schema_status=schema_status,
+        schema_errors=schema_errors,
     )
 
 
@@ -524,15 +647,34 @@ def _perform_sqlite_backup(source_db: Path, tmp_dest: Path, busy_timeout_ms: int
         raise _translate_sqlite_error(exc) from exc
 
 
+def _copy_backup_exclusively(tmp_dest: Path, dest_path: Path) -> None:
+    try:
+        fd = os.open(dest_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    except FileExistsError:
+        raise BackupExistsError(f"Backup destination already exists: {dest_path}") from None
+
+    try:
+        with tmp_dest.open("rb") as src_fh, os.fdopen(fd, "wb") as dst_fh:
+            shutil.copyfileobj(src_fh, dst_fh)
+            dst_fh.flush()
+            os.fsync(dst_fh.fileno())
+    except BaseException:
+        dest_path.unlink(missing_ok=True)
+        raise
+
+    restrict_file_permissions(dest_path)
+    tmp_dest.unlink(missing_ok=True)
+
+
 def _place_backup_without_overwrite(tmp_dest: Path, dest_path: Path) -> None:
     if dest_path.exists():
         raise BackupExistsError(f"Backup destination already exists: {dest_path}")
     try:
         os.link(tmp_dest, dest_path)
+    except FileExistsError:
+        raise BackupExistsError(f"Backup destination already exists: {dest_path}") from None
     except OSError:
-        if dest_path.exists():
-            raise BackupExistsError(f"Backup destination already exists: {dest_path}") from None
-        tmp_dest.replace(dest_path)
+        _copy_backup_exclusively(tmp_dest, dest_path)
     else:
         tmp_dest.unlink(missing_ok=True)
 
@@ -577,7 +719,8 @@ def backup_database(
         if not report.ok:
             raise DatabaseCorruptError(
                 f"Backup verification failed: integrity={report.integrity_messages}, "
-                f"fk_violations={report.foreign_key_violations}"
+                f"fk_violations={report.foreign_key_violations}, "
+                f"schema_status={report.schema_status}, schema_errors={report.schema_errors}"
             )
         _place_backup_without_overwrite(tmp_dest, dest_path)
         restrict_file_permissions(dest_path)
@@ -594,4 +737,6 @@ def backup_database(
         device_count=report.device_count,
         audit_count=report.audit_count,
         key_present=report.key_present,
+        schema_status=report.schema_status,
+        schema_errors=report.schema_errors,
     )
