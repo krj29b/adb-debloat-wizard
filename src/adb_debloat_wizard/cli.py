@@ -180,6 +180,9 @@ def _build_audit_deps() -> _audit.AuditDeps:
 def _launch_dashboard(args: argparse.Namespace) -> None:
     from adb_debloat_wizard.tui import run_dashboard
 
+    if args.recovery is not None:
+        run_dashboard(args.config, args.db, recovery=args.recovery)
+        return
     if not args.live and args.skip_dump is None:
         run_dashboard(args.config, args.db)
         return

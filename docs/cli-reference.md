@@ -39,6 +39,19 @@ Open the read-only dashboard in an interactive terminal. It shows the resolved S
 
 The dashboard works offline without ADB or an AI provider. Opening it does not enable history, initialize a database, migrate records or create an installation key. To record a future live audit, use `audit --history`. If you selected a custom database, pass the same `--db` path to both commands.
 
+### Recover from a journal
+
+```bash
+uv run wizard.py tui --recovery
+uv run wizard.py tui --recovery ./saved/rollback_example.json
+```
+
+Press **B** on the dashboard or use `--recovery` to browse the top-level `audits/recovery/rollback_*.json` files, newest first. **R** refreshes the list. **Enter** opens a preview. An explicit path opens that file directly. Direct recovery works independently of provider setup and the history database.
+
+Check the recorded device, transaction and entries. The preview runs offline. **Cancel** has initial focus. To authorize live changes, focus **Restore on device** with **Tab** and press **Enter**. The wizard locks the journal, checks that the reviewed file is current, verifies the recorded serial and reconciles each entry with live state. Reopen a changed or locked journal for fresh review.
+
+**Esc** goes back before confirmation or after completion. During rollback, **Q** waits for the operation to finish before exiting. Review the per-entry outcomes and summary. An incomplete result displays the same code 2 as CLI rollback. For automation or a terminal without Textual, use `rollback` and its process exit code.
+
 ### Preview a live audit or an existing dump
 
 ```bash
@@ -48,7 +61,7 @@ uv run wizard.py tui --live --history --db ./history.sqlite3
 
 `--live` opens a device picker. Choose an authorized serial with **↑** or **↓**, then press **Enter** to capture its state. Use **R** to refresh the list. Even a single device needs explicit selection. The wizard rechecks the serial before reading the device and creates a directory under `audits/` for the dump. A cancelled capture can leave partial files there.
 
-Textual runs in dry-run mode. It can send approved data to the agent and save local files. It never writes to the device. Live audits save a SQLite snapshot only with explicit `--history`, even when `history.enabled` is set. A history failure leaves the exported reports and package preview available.
+Textual audit previews run in dry-run mode. They can send approved data to the agent and save local files. Only a separately confirmed recovery can write to the device. Live audits save a SQLite snapshot only with explicit `--history`, even when `history.enabled` is set. A history failure leaves the exported reports and package preview available.
 
 ```bash
 uv run wizard.py tui --skip-dump ./android_audit --exclude-category device_admins --redact private_dns_specifier

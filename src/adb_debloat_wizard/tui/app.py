@@ -17,6 +17,7 @@ from adb_debloat_wizard.tui.browser import Browser
 from adb_debloat_wizard.tui.dashboard import RecentAudits, history_preference, recent_audits
 from adb_debloat_wizard.tui.devices import DevicePicker
 from adb_debloat_wizard.tui.history_view import Location
+from adb_debloat_wizard.tui.recovery import JournalBrowser, RollbackScreen
 
 _HEIGHT_BREAKPOINTS = [(0, "compact"), (30, "tall")]
 
@@ -32,15 +33,18 @@ class Dashboard(App[None]):
         db: Path | None,
         *,
         audit: tuple[Path, AuditOptions] | None = None,
+        recovery: Path | bool = False,
         live: tuple[AuditOptions, HistoryPolicy] | None = None,
     ) -> None:
         super().__init__()
         self.pending_audit = audit
         self.pending_live = live
+        self.recovery = recovery
         self.config_path = config
         self.db_override = db
         self.audits = RecentAudits("")
         self.bind("d", "devices", description=t("tui.devices"))
+        self.bind("b", "recovery", description=t("restore.title"))
         self.bind("r", "reload", description=t("tui.refresh"))
         self.bind("q", "quit", description=t("tui.quit"))
 
@@ -74,7 +78,9 @@ class Dashboard(App[None]):
         self.watch(
             table, "cursor_coordinate", lambda: self.show_details(table.cursor_row), init=False
         )
-        if self.pending_live is not None:
+        if self.recovery:
+            self.open_recovery(self.recovery)
+        elif self.pending_live is not None:
             options, policy = self.pending_live
             self.pending_live = None
             self.push_screen(DevicePicker(options, policy), self.after_audit)
@@ -85,11 +91,21 @@ class Dashboard(App[None]):
             self.pending_audit = None
             self.push_screen(AuditScreen(Source(directory.absolute()), options), self.after_audit)
 
+    def action_recovery(self) -> None:  # unref: ignore[unused-method]
+        if self.screen is self.home:
+            self.open_recovery(True)
+
+    def open_recovery(self, route: Path | bool) -> None:
+        screen = RollbackScreen(route) if isinstance(route, Path) else JournalBrowser()
+        self.push_screen(screen, self.after_audit)
+
     def after_audit(self, _: None) -> None:
         self.action_reload()
 
     async def action_quit(self) -> None:
-        if isinstance(self.screen, (AuditScreen, DevicePicker)) and self.screen.busy:
+        if isinstance(self.screen, RollbackScreen) and self.screen.running:
+            self.screen.defer_quit()
+        elif isinstance(self.screen, (AuditScreen, DevicePicker)) and self.screen.busy:
             self.screen.stop(quit_app=True)
         else:
             await super().action_quit()

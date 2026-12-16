@@ -205,14 +205,15 @@ class RollbackSummary:
         return EXIT_OK if self.is_complete else EXIT_ROLLBACK_INCOMPLETE
 
 
+def discover_recovery_files(recovery_dir: Path = DEFAULT_RECOVERY_DIR) -> list[Path]:
+    """List only top-level recovery journals, newest first."""
+    candidates = (p for p in recovery_dir.glob("rollback_*.json") if p.is_file())
+    return sorted(candidates, key=lambda p: p.stat().st_mtime, reverse=True)
+
+
 def discover_latest_recovery_file(recovery_dir: Path = DEFAULT_RECOVERY_DIR) -> Path | None:
-    """Find the newest rollback_*.json inside the dedicated recovery directory only."""
-    if not recovery_dir.is_dir():
-        return None
-    candidates = [p for p in recovery_dir.glob("rollback_*.json") if p.is_file()]
-    if not candidates:
-        return None
-    return max(candidates, key=lambda p: p.stat().st_mtime)
+    files = discover_recovery_files(recovery_dir)
+    return files[0] if files else None
 
 
 def legacy_v1_backup_path(path: Path) -> Path:
