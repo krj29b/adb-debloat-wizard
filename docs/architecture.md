@@ -18,34 +18,39 @@
 
 ```mermaid
 flowchart TD
-    Launcher["wizard.py (PEP 723 launcher)"] --> CLI["cli.py (routing & prompts)"]
+    Launcher["wizard.py (PEP 723 launcher)"] --> CLI["cli.py (facade & routing)"]
     EntryScript["adb-debloat-wizard (console script)"] --> CLI
 
-    CLI --> Pres["presentation.py (Rich tables & Markdown)"]
-    CLI --> I18n["i18n.py (importlib.resources YAML)"]
-    CLI --> Agent["agent.py (bundle, isolation & retry)"]
-    CLI --> Planner["planner.py (eligibility & write guards)"]
-    CLI --> Ops["operations.py (prompt-free workflows)"]
-    CLI --> Recovery["recovery.py (journal & reconciliation)"]
-    CLI --> ADB["adb.py (bounded ADB & state readers)"]
-    CLI --> History["history.py (immutable snapshots)"]
-    CLI --> Diff["diff.py (pure snapshot diff)"]
-    CLI --> Storage["storage/ (SQLite history, identity, migrations)"]
+    CLI --> Commands["commands/ (parser, audit, actions, history, doctor)"]
+    Commands --> Pres["presentation.py (Rich tables & Markdown)"]
+    Commands --> I18n["i18n.py (importlib.resources YAML)"]
+    Commands --> Capture["capture.py (immutable AuditCapture & bundle)"]
+    Commands --> Agent["agent.py (isolation & retry)"]
+    Commands --> Planner["planner.py (planning & write guards)"]
+    Commands --> Ops["operations.py (prompt-free workflows)"]
+    Commands --> Recovery["recovery.py (journal & reconciliation)"]
+    Commands --> ADB["adb.py (bounded ADB & state readers)"]
+    Commands --> History["history.py (immutable snapshots)"]
+    Commands --> Diff["diff.py (pure snapshot diff)"]
+    Commands --> Storage["storage/ (SQLite history, identity, migrations)"]
 
     Storage --> History
     Diff --> History
     History --> Models
     History --> Agent
 
+    Agent --> Capture
     Agent --> LLM["llm_api.py (OpenAI, Anthropic, Gemini)"]
     Agent --> Models["models.py (Pydantic v2 schemas)"]
+    Capture --> Models
     LLM --> Models
 
     Ops --> Recovery
-    Ops --> Planner
+    Ops --> Policy["policy.py (eligibility & critical tokens)"]
     Ops --> ADB
     Ops --> Models
 
+    Planner --> Policy
     Planner --> ADB
     Planner --> Models
 
@@ -62,13 +67,16 @@ flowchart TD
 | Module | Responsibility |
 | :--- | :--- |
 | `wizard.py` | Thin PEP 723 standalone launcher; prepends `src/` to `sys.path` and calls `adb_debloat_wizard.cli:main`. |
-| `src/adb_debloat_wizard/cli.py` | Argument parsing (`audit`, `harden`, `rollback`), early `--lang` detection, interactive `questionary` prompts, and exit-code propagation. |
-| `src/adb_debloat_wizard/presentation.py` | Rich terminal panels/tables, provider/bundle previews, workflow result summaries, offline `rollback --dry-run` rendering, and `audit_result.md` export. |
+| `src/adb_debloat_wizard/cli.py` | Thin CLI entrypoint and compatibility facade delegating subcommands to `commands/` with early `--lang` detection. |
+| `src/adb_debloat_wizard/commands/` | Modular subcommand definitions and handlers (`parser.py`, `audit.py`, `actions.py`, `history.py`, `doctor.py`). |
+| `src/adb_debloat_wizard/presentation.py` | Rich terminal panels/tables, provider/bundle previews, `doctor` diagnostics, workflow result summaries, offline `rollback --dry-run` rendering, and `audit_result.md` export. |
 | `src/adb_debloat_wizard/i18n.py` | `Translator` backed by `importlib.resources.files("adb_debloat_wizard")` with `en.yml` canonical fallback and CLI/config language detection. |
 | `src/adb_debloat_wizard/models.py` | Pydantic v2 schemas: `WrapperConfig`, `AuditReport`, `ProfilePackageInventory`, `DumpMetadata`, `RestoreCheckpoint`, discriminated-union `RollbackEntry`, and `RollbackRecord` (v2). |
-| `src/adb_debloat_wizard/agent.py` | Prompt assembly, provider/bundle preview, `--exclude-category` / `--redact` enforcement across retries, isolated `TemporaryDirectory` CLI execution, and Pydantic validation retry loop. |
+| `src/adb_debloat_wizard/capture.py` | Single-pass immutable `AuditCapture` loader (`load_audit_capture`) and sanitized provider bundle builder (`freeze_bundle`). |
+| `src/adb_debloat_wizard/agent.py` | Prompt assembly, provider summary, `--exclude-category` / `--redact` enforcement across retries, isolated `TemporaryDirectory` CLI execution, and Pydantic validation retry loop. |
 | `src/adb_debloat_wizard/llm_api.py` | Direct `httpx` clients for `openai_compat`, `anthropic`, and `gemini`, env-var-only key resolution, and sanitized HTTP/network error reporting. |
-| `src/adb_debloat_wizard/planner.py` | Per-profile package state resolution (`dump_package_state`), `CRITICAL_PACKAGE_TOKENS` screening, conflict filtering (`build_action_plan`), and `--skip-dump --allow-writes` guard (`verify_imported_dump_for_writes`). |
+| `src/adb_debloat_wizard/policy.py` | Centralized `CRITICAL_PACKAGE_TOKENS` screening and uniform `evaluate_package_eligibility()` policy decisions. |
+| `src/adb_debloat_wizard/planner.py` | Per-profile package state resolution (`dump_package_state`), conflict filtering (`build_action_plan`), and `--skip-dump --allow-writes` guard (`verify_imported_dump_for_writes`). |
 | `src/adb_debloat_wizard/operations.py` | Prompt-free execution workflows: `apply_disable_packages`, `filter_reversible_uninstalls`, `apply_uninstall_fallback`, `apply_restrict_packages`, and `apply_hardening_options`. |
 | `src/adb_debloat_wizard/recovery.py` | Exclusive transaction creation (`audits/recovery/`), `RecoveryJournal`, legacy v1 migration & `.v1.bak` backup, forward/rollback live reconciliation, and checkpointed multi-step restoration. |
 | `src/adb_debloat_wizard/history.py` | Pure immutable snapshot models (`AuditSnapshot`, `StoredAuditSnapshot`, `DeviceSummary`, `AuditSummary`), strict UTC/profile normalization, and `build_audit_snapshot()`. |
@@ -82,7 +90,10 @@ src/adb_debloat_wizard/
 ├── __init__.py     # Package metadata
 ├── adb.py          # Bounded-timeout ADB runner, strict state readers & read-only dump
 ├── agent.py        # Filtered CLI runner, provider preview, redaction & retry loop
-├── cli.py          # Command routing, prompt orchestration & CLI exit-code handling
+├── capture.py      # Single-pass immutable AuditCapture & sanitized provider bundle builder
+├── cli.py          # Thin CLI entrypoint & compatibility facade
+├── commands/       # Modular subcommands (parser, audit, actions, history, doctor)
+├── config.py       # Config precedence (--config > per-user > bundled defaults)
 ├── diff.py         # Pure snapshot comparison (profiles, coverage, states, versions, findings)
 ├── history.py      # Immutable audit snapshot models & dump-to-snapshot conversion
 ├── i18n.py         # importlib.resources YAML locale loader & --lang detection
@@ -90,7 +101,8 @@ src/adb_debloat_wizard/
 ├── locales/        # Packaged translation catalogs (en, pl, de, fr, it, es)
 ├── models.py       # Pydantic v2 models, discriminated-union rollback & dump verification
 ├── operations.py   # Prompt-free device operation workflows backed by RecoveryJournal
-├── planner.py      # Deterministic eligibility checks, conflicts & imported dump guards
+├── planner.py      # Deterministic conflict checks, planning & imported dump guards
+├── policy.py       # Centralized critical-package & eligibility policy decisions
 ├── presentation.py # Rich terminal tables, previews, workflow output & Markdown rendering
 ├── prompt.md       # Bundled default audit prompt
 ├── recovery.py     # Atomic pre-write recovery journal, migration & reconciliation
@@ -119,13 +131,14 @@ flowchart LR
    - Live runs wait for an authorized device via `wait_for_adb_device()` and dump into `audits/audit_<YYYYMMDD_HHMMSS>/`.
    - Imported dumps (`--skip-dump <dir>`) default to read-only (`effective_dry_run = True`, `serial = None`). Device writes are permitted only when `--allow-writes` is passed **and** `verify_imported_dump_for_writes()` verifies `dump_meta.json` against the live device serial, 24-hour freshness window (`_is_metadata_fresh`), and per-profile package SHA-256 fingerprints (`_fingerprints_match_live`).
 2. **Read-Only ADB Dump (`dump_android_state`)**:
-   - Collects `users_ids.txt`, per-profile `packages_u<id>_{enabled,3rdparty,disabled,all_uninstalled}.txt`, `running_services.txt`, `device_admins.txt`, `special_access.txt`, `privacy_settings.txt`, and `dump_meta.json`.
+   - Collects `users_ids.txt`, per-profile `packages_u<id>_{enabled,3rdparty,disabled,all_uninstalled}.txt`, `running_services.txt`, `device_admins.txt`, `special_access.txt`, `privacy_settings.txt`, and `dump_meta.json` (including local-only OS release/build fingerprint and per-profile package version codes for history diffing).
    - Computes per-profile package fingerprints with `compute_profile_package_fingerprint()`.
+   - Loads the dump once into an immutable `AuditCapture` (`load_audit_capture()`), which supplies the frozen sanitized bundle, Pydantic validation context, action plan inputs, and history snapshot without re-reading mutable files on disk.
 3. **Provider Preview & AI Analysis (`_confirm_provider_transmission`, `run_agent_with_retry`)**:
    - Previews provider destination/model, categories, file count, excluded categories, redacted fields, and byte size via `print_provider_preview()`, requiring explicit confirmation (`default=False`).
-   - Applies `--exclude-category` and `--redact` deterministically on the initial prompt and every retry.
+   - Reuses the frozen `AuditCapture` bundle verbatim with `--exclude-category` and `--redact` on the initial prompt and every retry.
 4. **Validation & Artifacts (`AuditReport`, `_write_audit_artifacts`)**:
-   - Parses JSON (`extract_json_payload`, optional `stdout_envelope_key` unwrapping), validates `AuditReport` with `context={"audit_dir": audit_dir}`, and retries up to `--retries` times with validation error feedback.
+   - Parses JSON (`extract_json_payload`, optional `stdout_envelope_key` unwrapping), validates `AuditReport` against the immutable `AuditCapture` (`context={"audit_dir": audit_dir, "audit_capture": capture}`), and retries up to `--retries` times with validation error feedback.
    - Persists `audit_result.json` and `audit_result.md`.
 5. **Deterministic Planning & Selection (`build_action_plan`, `select_packages_to_disable`, `select_packages_to_restrict`)**:
    - Independently of the AI, `build_action_plan()` filters out duplicate/conflicting `(profile, package)` pairs, packages matching `CRITICAL_PACKAGE_TOKENS`, and packages whose recorded state in `ProfilePackageInventory` is not `"enabled"`.
@@ -134,13 +147,13 @@ flowchart LR
    - Requires final confirmation (`default=False`), binds to `active_serial`, and executes through `RecoveryJournal` into `audits/recovery/rollback_<timestamp>_<tx_id>.json`:
      - `apply_disable_packages()`: captures `previous_enabled_override` via `read_package_enabled_override()` and runs `pm disable-user`.
      - `_handle_uninstall_fallback()`: for failed disables, `filter_reversible_uninstalls()` screens for system packages; if confirmed, `apply_uninstall_fallback()` re-verifies device serial, eligibility, live effective state, and enabled override immediately before each `pm uninstall -k --user` write (`_verify_fallback_item`).
-     - `apply_restrict_packages()`: reads prior AppOps modes (`RUN_IN_BACKGROUND`, `RUN_ANY_IN_BACKGROUND`) and standby bucket (`read_standby_bucket()`), skipping targets whose prior state is `"unknown"`, then applies `"ignore"` / `"restricted"`.
+     - `apply_restrict_packages()`: reads prior AppOps modes (`RUN_IN_BACKGROUND`, `RUN_ANY_IN_BACKGROUND`, `READ_CLIPBOARD`, `ACCESS_BACKGROUND_LOCATION`) and standby bucket (`read_standby_bucket()`), skipping targets whose prior state is `"unknown"`, then applies `"ignore"` / `"restricted"`.
 
 ### 3.2 `harden`
 
-1. `select_hardening_options()` presents `HARDENING_OPTIONS` (`wifi_scan`, `ble_scan`, `lockscreen_private`, `crash_reports`, `private_dns_quad9`) unchecked by default.
+1. `select_hardening_options()` presents `HARDENING_OPTIONS` (`wifi_scan`, `ble_scan`, `lockscreen_private`, `crash_reports`, `private_dns_quad9`, `captive_portal_grapheneos`) unchecked by default.
 2. In live mode, `execute_hardening()` confirms against `active_serial` and delegates to `apply_hardening_options()`.
-3. Each setting reads its prior state via `read_setting_state()`. Settings returning `"unknown"` are skipped; `"value"` and confirmed `"absent"` snapshot `previous_present` and `previous_value` into `SettingRollbackEntry` inside `RecoveryJournal`.
+3. Each setting reads its prior state via `read_setting_state()`. Settings returning `"unknown"` are skipped; `"value"` and confirmed `"absent"` snapshot `previous_present` and `previous_value` into `SettingRollbackEntry` inside `RecoveryJournal`. Multi-setting options preflight all prior states before writing any member and share a `group_id`.
 
 ### 3.3 `rollback`
 

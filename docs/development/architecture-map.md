@@ -5,11 +5,14 @@
 | Path | Responsibility |
 |---|---|
 | `wizard.py` | Standalone PEP 723 CLI launcher |
-| `src/adb_debloat_wizard/cli.py` | CLI routing (`audit`, `harden`, `rollback`) and prompts |
+| `src/adb_debloat_wizard/cli.py` | Thin CLI entrypoint and compatibility facade |
+| `src/adb_debloat_wizard/commands/` | Subcommand parsers and handlers (`parser.py`, `audit.py`, `actions.py`, `history.py`, `doctor.py`) |
 | `src/adb_debloat_wizard/operations.py` | Prompt-free disable, uninstall, restrict, and hardening workflows |
 | `src/adb_debloat_wizard/presentation.py` | Rich terminal UI and Markdown report rendering |
 | `src/adb_debloat_wizard/adb.py` | Bounded ADB runner, tri-state readers, and dumps |
-| `src/adb_debloat_wizard/planner.py` | Deterministic eligibility, conflict checks, and write guards |
+| `src/adb_debloat_wizard/capture.py` | Single-pass immutable `AuditCapture` and sanitized provider bundle builder |
+| `src/adb_debloat_wizard/policy.py` | Centralized critical-package screening and uniform package eligibility rules |
+| `src/adb_debloat_wizard/planner.py` | Action planning, conflict checks, and imported-dump write guards |
 | `src/adb_debloat_wizard/recovery.py` | Atomic recovery journal, reconciliation, and v1 migration |
 | `src/adb_debloat_wizard/history.py` | Immutable audit snapshot models and dump conversion |
 | `src/adb_debloat_wizard/diff.py` | Pure coverage-aware snapshot diffing |

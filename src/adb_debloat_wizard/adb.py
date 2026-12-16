@@ -303,6 +303,60 @@ def compute_live_profile_fingerprint(adb: str, serial: str, uid: str) -> str | N
     )
 
 
+_VERSION_CODE_LINE_RE = re.compile(
+    r"^package:([a-zA-Z0-9_]+(?:\.[a-zA-Z0-9_]+)+)\s+versionCode:(\d+)$"
+)
+
+
+def _read_device_prop(adb: str, serial: str, prop: str) -> str | None:
+    res = run_adb_result(
+        adb,
+        ["shell", "getprop", prop],
+        serial=serial,
+        timeout=ADB_TIMEOUT_QUICK,
+    )
+    if res.timed_out or res.returncode != 0:
+        return None
+    text = res.stdout.replace("\r", "").strip()
+    if not text or _looks_like_adb_error(text):
+        return None
+    first_line = text.splitlines()[0].strip()
+    return first_line or None
+
+
+def read_device_os_metadata(adb: str, serial: str) -> tuple[str | None, str | None]:
+    """Read Android release version and build fingerprint (best-effort, strictly read-only)."""
+    android_version = _read_device_prop(adb, serial, "ro.build.version.release")
+    build_fingerprint = _read_device_prop(adb, serial, "ro.build.fingerprint")
+    return android_version, build_fingerprint
+
+
+def parse_package_version_lines(raw: str) -> dict[str, int]:
+    """Parse `pm list packages --show-versioncode` output into {package: version_code}."""
+    versions: dict[str, int] = {}
+    for line in raw.replace("\r", "").splitlines():
+        match = _VERSION_CODE_LINE_RE.match(line.strip())
+        if match:
+            versions[match.group(1)] = int(match.group(2))
+    return versions
+
+
+def read_profile_package_versions(adb: str, serial: str, uid: str) -> dict[str, int]:
+    """Read per-profile package version codes (best-effort, returns {} when unavailable)."""
+    res = run_adb_result(
+        adb,
+        ["shell", "pm", "list", "packages", "--show-versioncode", "-u", "--user", uid],
+        serial=serial,
+        timeout=ADB_TIMEOUT_PACKAGE,
+    )
+    if res.timed_out or res.returncode != 0:
+        return {}
+    err_text = (res.stderr or res.stdout).strip()
+    if _looks_like_adb_error(err_text):
+        return {}
+    return parse_package_version_lines(res.stdout)
+
+
 def _dump_profile_packages(adb: str, serial: str, uid: str, out_dir: Path) -> tuple[int, str]:
     total_for_uid = 0
     captured: dict[str, list[str]] = {}
@@ -343,6 +397,8 @@ PRIVACY_SETTINGS: tuple[tuple[SettingNamespace, str], ...] = (
     ("global", "ble_scan_always_enabled"),
     ("secure", "lock_screen_allow_private_notifications"),
     ("global", "send_action_app_error"),
+    ("global", "captive_portal_http_url"),
+    ("global", "captive_portal_https_url"),
 )
 
 DEVICE_ADMIN_LINE_RE = re.compile(r"(?:ComponentInfo\{[^}]+\}|Device Owner:|Profile Owner:)")
@@ -443,6 +499,22 @@ HARDENING_OPTIONS: tuple[HardeningOption, ...] = (
         settings=(
             ("global", "private_dns_mode", "hostname"),
             ("global", "private_dns_specifier", "dns.quad9.net"),
+        ),
+    ),
+    HardeningOption(
+        id="captive_portal_grapheneos",
+        label_key="harden.opt_captive_portal_grapheneos",
+        settings=(
+            (
+                "global",
+                "captive_portal_http_url",
+                "http://connectivitycheck.grapheneos.network/generate_204",
+            ),
+            (
+                "global",
+                "captive_portal_https_url",
+                "https://connectivitycheck.grapheneos.network/generate_204",
+            ),
         ),
     ),
 )
@@ -560,6 +632,7 @@ APPOPS_RESTRICT_OPS = (
     "RUN_IN_BACKGROUND",
     "RUN_ANY_IN_BACKGROUND",
     "READ_CLIPBOARD",
+    "ACCESS_BACKGROUND_LOCATION",
 )
 
 
@@ -799,6 +872,7 @@ def dump_android_state(adb: str, serial: str, out_dir: Path, *, exclusive: bool 
     empty_profiles: list[str] = []
     fingerprints: dict[str, str] = {}
     profile_coverage: dict[str, Literal["complete", "partial", "unknown"]] = {}
+    package_versions: dict[str, dict[str, int]] = {}
     for uid in user_ids:
         count, fp = _dump_profile_packages(adb, serial, uid, out_dir)
         profile_label = f"u{uid}"
@@ -808,6 +882,9 @@ def dump_android_state(adb: str, serial: str, out_dir: Path, *, exclusive: bool 
             profile_coverage[profile_label] = "unknown"
         else:
             profile_coverage[profile_label] = "complete"
+            versions = read_profile_package_versions(adb, serial, uid)
+            if versions:
+                package_versions[profile_label] = versions
 
     services_raw = run_adb(
         adb, ["shell", "dumpsys", "activity", "services"], serial=serial, timeout=ADB_TIMEOUT_DUMP
@@ -821,12 +898,16 @@ def dump_android_state(adb: str, serial: str, out_dir: Path, *, exclusive: bool 
     _dump_device_admins(adb, serial, out_dir)
     _dump_special_access(adb, serial, user_ids, out_dir)
     _dump_privacy_settings(adb, serial, out_dir)
+    android_version, build_fingerprint = read_device_os_metadata(adb, serial)
 
     meta = DumpMetadata(
         device_serial=serial,
         created_at=datetime.now(UTC).isoformat(),
         package_fingerprints=fingerprints,
         profile_coverage=profile_coverage,
+        android_version=android_version,
+        build_fingerprint=build_fingerprint,
+        package_versions=package_versions,
     )
     (out_dir / "dump_meta.json").write_text(meta.model_dump_json(indent=2), encoding="utf-8")
 

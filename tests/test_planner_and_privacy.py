@@ -570,3 +570,99 @@ def test_a03_transmitted_bundle_matches_frozen_preview_even_if_directory_mutates
         assert "com.example.bloat" in prompt
     assert "Previous Attempt Validation Error" in seen_prompts[1]
     assert "com.hallucinated.pkg" in seen_prompts[1]
+
+
+def test_policy_module_uniform_eligibility_and_planner_compat() -> None:
+    from adb_debloat_wizard import policy
+
+    assert policy.is_potentially_critical("com.android.systemui") is True
+    assert planner.is_potentially_critical("com.android.systemui") is True
+    assert policy.check_package_policy_block("com.android.systemui") == "critical_package"
+    assert planner.check_package_policy_block("com.android.systemui") == "critical_package"
+
+    cases = [
+        ("com.example.bloat", False, "enabled", True, None),
+        ("com.example.bloat", True, "enabled", False, "conflict"),
+        ("com.android.systemui", False, "enabled", False, "critical_package"),
+        ("com.example.bloat", False, "disabled", False, "already_disabled"),
+        ("com.example.bloat", False, "uninstalled", False, "already_uninstalled"),
+        ("com.example.bloat", False, "absent", False, "absent_in_profile"),
+        ("com.example.bloat", False, "unknown", False, "unknown_state"),
+    ]
+    for pkg, is_conflict, state, expected_allowed, expected_reason in cases:
+        decision = policy.evaluate_package_eligibility(
+            package=pkg, is_conflict=is_conflict, package_state=state
+        )
+        assert decision.allowed is expected_allowed
+        assert decision.reason == expected_reason
+
+
+def test_immutable_audit_capture_survives_disk_mutation(tmp_path: Path) -> None:
+    from adb_debloat_wizard import capture, history
+
+    audit_dir = tmp_path / "audit_capture"
+    audit_dir.mkdir()
+    (audit_dir / "users_ids.txt").write_text("0\n", encoding="utf-8")
+    (audit_dir / "packages_u0_enabled.txt").write_text(
+        "package:com.example.bloat\npackage:com.example.keep\n", encoding="utf-8"
+    )
+    (audit_dir / "packages_u0_disabled.txt").write_text("", encoding="utf-8")
+    (audit_dir / "packages_u0_all_uninstalled.txt").write_text(
+        "package:com.example.bloat\npackage:com.example.keep\n", encoding="utf-8"
+    )
+    (audit_dir / "running_services.txt").write_text("", encoding="utf-8")
+    (audit_dir / "special_access.txt").write_text(
+        "u0 SYSTEM_ALERT_WINDOW allow=com.example.bloat\n", encoding="utf-8"
+    )
+    meta = models.DumpMetadata(
+        device_serial="CAPSER1",
+        created_at="2026-12-15T12:00:00+00:00",
+        package_fingerprints={"u0": "fp1"},
+        profile_coverage={"u0": "complete"},
+    )
+    (audit_dir / "dump_meta.json").write_text(meta.model_dump_json(), encoding="utf-8")
+
+    snap_capture = capture.load_audit_capture(audit_dir)
+
+    # Mutate files on disk after loading the capture
+    (audit_dir / "packages_u0_enabled.txt").write_text(
+        "package:com.mutated.only\n", encoding="utf-8"
+    )
+    (audit_dir / "special_access.txt").write_text(
+        "u0 SYSTEM_ALERT_WINDOW allow=com.mutated.only\n", encoding="utf-8"
+    )
+    (audit_dir / "dump_meta.json").unlink()
+
+    bundle = snap_capture.freeze_bundle()
+    assert "com.example.bloat" in bundle.rendered_bundle
+    assert "com.mutated.only" not in bundle.rendered_bundle
+
+    payload = json.dumps(
+        {
+            "safe_to_disable": [
+                {
+                    "package": "com.example.bloat",
+                    "profile": "u0",
+                    "reason": "Bloatware",
+                    "risk": "low",
+                }
+            ],
+            "move_to_shelter": [],
+            "manual_review": [],
+        }
+    )
+    report = models.AuditReport.model_validate_json(
+        payload, context={"audit_dir": audit_dir, "audit_capture": snap_capture}
+    )
+    plan = planner.build_action_plan(report, audit_dir, capture=snap_capture)
+    assert [i.package for i in plan.eligible_disable] == ["com.example.bloat"]
+
+    audit_snap = history.build_audit_snapshot(
+        audit_dir, report, audit_id="cap-1", capture=snap_capture
+    )
+    u0_prof = audit_snap.profiles[0]
+    assert u0_prof.coverage == "complete"
+    assert {p.package: p.state for p in u0_prof.packages} == {
+        "com.example.bloat": "enabled",
+        "com.example.keep": "enabled",
+    }

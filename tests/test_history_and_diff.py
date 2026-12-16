@@ -545,3 +545,82 @@ def test_a07_empty_inventories_record_unknown_coverage_and_avoid_false_removals(
     assert [(c.package, c.kind) for c in diff_confirmed.package_changes] == [
         ("com.example.b", "removed")
     ]
+
+
+def test_package_versions_and_os_metadata_flow_into_snapshots_and_diffs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from adb_debloat_wizard import adb, agent
+
+    parsed = adb.parse_package_version_lines(
+        "package:com.example.app versionCode:102\n"
+        "package:com.example.bad versionCode:-1\n"
+        "not a package line\n"
+        "package:com.example.other versionCode:500\n"
+    )
+    assert parsed == {"com.example.app": 102, "com.example.other": 500}
+
+    def _run_dump(serial: str, out_dir: Path, ver_a: int, ver_b: int, android_rel: str) -> Path:
+        def fake_adb(
+            _adb: str, args: list[str], serial: str | None = None, timeout: float = 10.0
+        ) -> adb.AdbCommandResult:
+            cmd = " ".join(args)
+            if cmd == "shell pm list users":
+                return adb.AdbCommandResult(0, "UserInfo{0:Owner:13} running\n", "")
+            if cmd == "shell pm list packages -e --user 0":
+                return adb.AdbCommandResult(
+                    0, "package:com.example.app\npackage:com.example.other\n", ""
+                )
+            if cmd == "shell pm list packages -u --user 0":
+                return adb.AdbCommandResult(
+                    0, "package:com.example.app\npackage:com.example.other\n", ""
+                )
+            if cmd == "shell pm list packages --show-versioncode -u --user 0":
+                return adb.AdbCommandResult(
+                    0,
+                    f"package:com.example.app versionCode:{ver_a}\n"
+                    f"package:com.example.other versionCode:{ver_b}\n",
+                    "",
+                )
+            if cmd == "shell getprop ro.build.version.release":
+                return adb.AdbCommandResult(0, f"{android_rel}\n", "")
+            if cmd == "shell getprop ro.build.fingerprint":
+                return adb.AdbCommandResult(0, "oem/device/fp:14/BUILD/123:user/release-keys\n", "")
+            if cmd.startswith("shell settings get "):
+                return adb.AdbCommandResult(0, "null\n", "")
+            return adb.AdbCommandResult(0, "", "")
+
+        monkeypatch.setattr(adb, "run_adb_result", fake_adb)
+        return adb.dump_android_state("adb", serial, out_dir)
+
+    d1 = _run_dump("SER_VER", tmp_path / "d1", ver_a=100, ver_b=300, android_rel="14")
+    d2 = _run_dump("SER_VER", tmp_path / "d2", ver_a=150, ver_b=250, android_rel="15")
+
+    meta1 = models.DumpMetadata.model_validate_json(
+        (d1 / "dump_meta.json").read_text(encoding="utf-8")
+    )
+    assert meta1.android_version == "14"
+    assert meta1.build_fingerprint == "oem/device/fp:14/BUILD/123:user/release-keys"
+    assert meta1.package_versions == {"u0": {"com.example.app": 100, "com.example.other": 300}}
+
+    # OS fingerprint and dump_meta.json stay local and are never included in provider bundles
+    bundle = agent.freeze_audit_bundle(d1)
+    assert "dump_meta.json" not in bundle.preview.files
+    assert "oem/device/fp:14/BUILD/123" not in bundle.rendered_bundle
+
+    empty_report = models.AuditReport(safe_to_disable=[], move_to_shelter=[], manual_review=[])
+    snap1 = build_audit_snapshot(d1, empty_report, audit_id="v1")
+    snap2 = build_audit_snapshot(d2, empty_report, audit_id="v2")
+    assert snap1.android_version == "14"
+    assert snap2.android_version == "15"
+
+    diff = diff_snapshots(
+        StoredAuditSnapshot("dev-v", None, snap1),
+        StoredAuditSnapshot("dev-v", None, snap2),
+    )
+    assert [
+        (vc.package, vc.before_code, vc.after_code, vc.direction) for vc in diff.version_changes
+    ] == [
+        ("com.example.app", 100, 150, "upgrade"),
+        ("com.example.other", 300, 250, "downgrade"),
+    ]

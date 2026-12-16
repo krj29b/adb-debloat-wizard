@@ -10,8 +10,35 @@
     "tests/test_planner_and_privacy.py",
     "tests/test_wizard.py",
 ]
+"src/adb_debloat_wizard/capture.py" = [
+    "tests/test_planner_and_privacy.py",
+    "tests/test_history_and_diff.py",
+    "tests/test_wizard.py",
+]
+"src/adb_debloat_wizard/policy.py" = [
+    "tests/test_planner_and_privacy.py",
+    "tests/test_operations_and_cli.py",
+]
 "src/adb_debloat_wizard/planner.py" = [
     "tests/test_planner_and_privacy.py",
+    "tests/test_operations_and_cli.py",
+]
+"src/adb_debloat_wizard/commands/actions.py" = [
+    "tests/test_operations_and_cli.py",
+    "tests/test_recovery.py",
+    "tests/test_wizard.py",
+]
+"src/adb_debloat_wizard/commands/audit.py" = [
+    "tests/test_operations_and_cli.py",
+    "tests/test_history_cli.py",
+    "tests/test_planner_and_privacy.py",
+    "tests/test_wizard.py",
+]
+"src/adb_debloat_wizard/commands/doctor.py" = ["tests/test_operations_and_cli.py"]
+"src/adb_debloat_wizard/commands/history.py" = ["tests/test_history_cli.py"]
+"src/adb_debloat_wizard/commands/parser.py" = [
+    "tests/test_wizard.py",
+    "tests/test_history_cli.py",
     "tests/test_operations_and_cli.py",
 ]
 "src/adb_debloat_wizard/recovery.py" = [

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from rich.panel import Panel
 from rich.table import Table
@@ -30,6 +31,9 @@ from adb_debloat_wizard.operations import (
 from adb_debloat_wizard.recovery import RollbackOutcome, RollbackSummary, summarize_record_actions
 from adb_debloat_wizard.storage.database import DatabaseCheckReport
 from adb_debloat_wizard.storage.history import PrunePreview, RecoveryIndexEntry
+
+if TYPE_CHECKING:
+    from adb_debloat_wizard.commands.doctor import DoctorCheck
 
 
 def render_markdown(report: AuditReport) -> str:
@@ -709,3 +713,27 @@ def print_recovery_index_table(entries: Sequence[RecoveryIndexEntry]) -> None:
             console.print(
                 f"[yellow]{t('db.missing_source_tag')}:[/yellow] {entry.journal_id} ({entry.source_path})"
             )
+
+
+def print_doctor_report(checks: Sequence[DoctorCheck]) -> None:
+    table = Table(title=t("doctor.title"))
+    table.add_column(t("doctor.col_check"), no_wrap=True)
+    table.add_column(t("doctor.col_status"), no_wrap=True)
+    table.add_column(t("doctor.col_detail"), overflow="fold")
+    badges = {
+        "ok": "[green]OK[/green]",
+        "warn": "[yellow]WARN[/yellow]",
+        "error": "[red]ERROR[/red]",
+    }
+    for item in checks:
+        table.add_row(item.name, badges[item.status], item.detail)
+    console.print(table)
+
+    error_count = sum(1 for item in checks if item.status == "error")
+    warn_count = sum(1 for item in checks if item.status == "warn")
+    if error_count:
+        console.print(t("doctor.summary_error", errors=error_count, warnings=warn_count))
+    elif warn_count:
+        console.print(t("doctor.summary_warn", warnings=warn_count))
+    else:
+        console.print(t("doctor.summary_ok", count=len(checks)))

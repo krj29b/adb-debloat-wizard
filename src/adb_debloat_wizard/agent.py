@@ -17,6 +17,14 @@ from pathlib import Path
 from pydantic import ValidationError
 from rich.panel import Panel
 
+from adb_debloat_wizard.capture import (
+    AUDIT_CATEGORIES,
+    AuditCapture,
+    BundlePreview,
+    FrozenAuditBundle,
+    load_audit_capture,
+    redact_bundle_content,
+)
 from adb_debloat_wizard.i18n import console, get_translator, t
 from adb_debloat_wizard.llm_api import (
     DEFAULT_BASE_URLS,
@@ -26,14 +34,22 @@ from adb_debloat_wizard.llm_api import (
 )
 from adb_debloat_wizard.models import AgentConfig, ApiAgentConfig, AuditReport, CliAgentConfig
 
-AUDIT_CATEGORIES: tuple[tuple[str, str], ...] = (
-    ("users", "users_ids.txt"),
-    ("packages", "packages_*.txt"),
-    ("services", "running_services.txt"),
-    ("device_admins", "device_admins.txt"),
-    ("special_access", "special_access.txt"),
-    ("privacy_settings", "privacy_settings.txt"),
-)
+__all__ = [
+    "AUDIT_CATEGORIES",
+    "BundlePreview",
+    "FrozenAuditBundle",
+    "build_agent_env",
+    "build_prompt",
+    "describe_audit_bundle",
+    "describe_provider",
+    "extract_json_payload",
+    "freeze_audit_bundle",
+    "load_audit_bundle",
+    "redact_bundle_content",
+    "resolve_prompt_path",
+    "run_agent_once",
+    "run_agent_with_retry",
+]
 
 BASE_SAFE_ENV_VARS: frozenset[str] = frozenset(
     {
@@ -69,24 +85,6 @@ BASE_SAFE_ENV_VARS: frozenset[str] = frozenset(
         "no_proxy",
     }
 )
-
-
-@dataclass(frozen=True, slots=True)
-class BundlePreview:
-    categories: tuple[str, ...]
-    files: tuple[str, ...]
-    excluded_categories: tuple[str, ...]
-    redacted_fields: tuple[str, ...]
-    total_bytes: int
-
-
-@dataclass(frozen=True, slots=True)
-class FrozenAuditBundle:
-    """Immutable sanitized audit bundle shared verbatim between preview and all transmission attempts."""
-
-    preview: BundlePreview
-    rendered_bundle: str
-    redacted_values: frozenset[str]
 
 
 @dataclass(frozen=True, slots=True)
@@ -126,82 +124,15 @@ def build_agent_env(
     return env
 
 
-def _redact_line(line: str, targets: set[str], redacted_values: set[str]) -> str:
-    if "=" not in line:
-        return line
-    key_part, val_part = line.split("=", 1)
-    key = key_part.strip()
-    short_key = key.split(".")[-1]
-    if key not in targets and short_key not in targets:
-        return line
-    val = val_part.strip()
-    if val and val not in ("null", "none", "<unreadable>", "[REDACTED]"):
-        redacted_values.add(val)
-    return f"{key_part}=[REDACTED]"
-
-
-def redact_bundle_content(content: str, redact_fields: Collection[str]) -> tuple[str, set[str]]:
-    """Redact matching key=value fields and return sanitized text plus redacted raw values."""
-    targets = {field.strip() for field in redact_fields if field.strip()}
-    if not targets:
-        return content, set()
-    redacted_values: set[str] = set()
-    lines = [_redact_line(line, targets, redacted_values) for line in content.splitlines()]
-    return "\n".join(lines), redacted_values
-
-
-def _collect_bundle_sections(
-    audit_dir: Path,
-    exclude_categories: Collection[str] = (),
-    redact_fields: Collection[str] = (),
-) -> tuple[list[tuple[str, Path, str]], set[str], list[str]]:
-    excluded = {cat.strip() for cat in exclude_categories if cat.strip()}
-    sections: list[tuple[str, Path, str]] = []
-    redacted_values: set[str] = set()
-    active_categories: list[str] = []
-
-    for category, pattern in AUDIT_CATEGORIES:
-        if category in excluded:
-            continue
-        matched = sorted(audit_dir.glob(pattern))
-        if matched:
-            active_categories.append(category)
-        for path in matched:
-            raw = path.read_text(encoding="utf-8").strip()
-            sanitized, vals = redact_bundle_content(raw, redact_fields)
-            redacted_values.update(vals)
-            sections.append((category, path, sanitized))
-
-    if not sections:
-        raise FileNotFoundError(t("errors.no_audit_files", audit_dir=audit_dir))
-    return sections, redacted_values, active_categories
-
-
 def freeze_audit_bundle(
     audit_dir: Path,
     exclude_categories: Collection[str] = (),
     redact_fields: Collection[str] = (),
 ) -> FrozenAuditBundle:
     """Read, sanitize, and freeze an immutable audit bundle for preview and transmission."""
-    sections, redacted_values, active_categories = _collect_bundle_sections(
-        audit_dir,
+    return load_audit_capture(audit_dir).freeze_bundle(
         exclude_categories=exclude_categories,
         redact_fields=redact_fields,
-    )
-    rendered = "\n\n".join(
-        f'<file name="{path.name}">\n{content}\n</file>' for _, path, content in sections
-    )
-    preview = BundlePreview(
-        categories=tuple(active_categories),
-        files=tuple(path.name for _, path, _ in sections),
-        excluded_categories=tuple(sorted({c for c in exclude_categories if c.strip()})),
-        redacted_fields=tuple(sorted({f for f in redact_fields if f.strip()})),
-        total_bytes=len(rendered.encode("utf-8")),
-    )
-    return FrozenAuditBundle(
-        preview=preview,
-        rendered_bundle=rendered,
-        redacted_values=frozenset(redacted_values),
     )
 
 
@@ -337,7 +268,13 @@ def _build_agent_command(
     return cmd
 
 
-def _run_cli_agent_once(agent: CliAgentConfig, prompt: str, audit_dir: Path) -> AuditReport:
+def _run_cli_agent_once(
+    agent: CliAgentConfig,
+    prompt: str,
+    audit_dir: Path,
+    *,
+    audit_capture: AuditCapture | None = None,
+) -> AuditReport:
     binary = shutil.which(agent.command[0])
     if not binary:
         raise ProviderConfigError(t("errors.agent_binary_not_found", binary=agent.command[0]))
@@ -394,15 +331,25 @@ def _run_cli_agent_once(agent: CliAgentConfig, prompt: str, audit_dir: Path) -> 
             raw_output = proc.stdout
 
         payload = extract_json_payload(raw_output, agent.stdout_envelope_key)
-        return AuditReport.model_validate_json(payload, context={"audit_dir": audit_dir})
+        return AuditReport.model_validate_json(
+            payload, context={"audit_dir": audit_dir, "audit_capture": audit_capture}
+        )
 
 
-def run_agent_once(agent: AgentConfig, prompt: str, audit_dir: Path) -> AuditReport:
+def run_agent_once(
+    agent: AgentConfig,
+    prompt: str,
+    audit_dir: Path,
+    *,
+    audit_capture: AuditCapture | None = None,
+) -> AuditReport:
     if isinstance(agent, ApiAgentConfig):
         raw_output = call_llm_api(agent, prompt)
         payload = extract_json_payload(raw_output)
-        return AuditReport.model_validate_json(payload, context={"audit_dir": audit_dir})
-    return _run_cli_agent_once(agent, prompt, audit_dir)
+        return AuditReport.model_validate_json(
+            payload, context={"audit_dir": audit_dir, "audit_capture": audit_capture}
+        )
+    return _run_cli_agent_once(agent, prompt, audit_dir, audit_capture=audit_capture)
 
 
 def run_agent_with_retry(
@@ -415,13 +362,22 @@ def run_agent_with_retry(
     redact_fields: Collection[str] = (),
     *,
     frozen_bundle: FrozenAuditBundle | None = None,
+    audit_capture: AuditCapture | None = None,
 ) -> AuditReport:
     console.print(Panel.fit(t("step34.panel", agent=agent_name)))
-    bundle = frozen_bundle or freeze_audit_bundle(
-        audit_dir,
-        exclude_categories=exclude_categories,
-        redact_fields=redact_fields,
-    )
+    if frozen_bundle is not None:
+        bundle = frozen_bundle
+    elif audit_capture is not None:
+        bundle = audit_capture.freeze_bundle(
+            exclude_categories=exclude_categories,
+            redact_fields=redact_fields,
+        )
+    else:
+        bundle = freeze_audit_bundle(
+            audit_dir,
+            exclude_categories=exclude_categories,
+            redact_fields=redact_fields,
+        )
     prompt_template_text = resolve_prompt_path(base_prompt).read_text(encoding="utf-8").strip()
 
     last_validation_error: str | None = None
@@ -436,7 +392,7 @@ def run_agent_with_retry(
         console.print(t("step34.running", agent=agent_name, attempt=attempt, total=retries + 1))
 
         try:
-            report = run_agent_once(agent_cfg, prompt, audit_dir)
+            report = run_agent_once(agent_cfg, prompt, audit_dir, audit_capture=audit_capture)
             console.print(t("step34.validated"))
             return report
         except ProviderConfigError as exc:

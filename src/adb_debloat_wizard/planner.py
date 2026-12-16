@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Collection, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 from pydantic import ValidationError
 
@@ -30,34 +30,30 @@ from adb_debloat_wizard.models import (
     load_profile_inventories,
 )
 
-CRITICAL_PACKAGE_TOKENS = (
-    "systemui",
-    "webview",
-    "launcher",
-    "telephony",
-    "permissioncontroller",
-    "keychain",
-    "biometrics",
-    "com.google.android.gms",
-    "com.google.android.gsf",
-    "com.android.settings",
+if TYPE_CHECKING:
+    from adb_debloat_wizard.capture import AuditCapture
+from adb_debloat_wizard.policy import (
+    CRITICAL_PACKAGE_TOKENS,
+    check_package_policy_block,
+    evaluate_package_eligibility,
+    is_potentially_critical,
 )
 
-
-def is_potentially_critical(package: str) -> bool:
-    low = package.lower()
-    return any(tok in low for tok in CRITICAL_PACKAGE_TOKENS)
-
-
-def check_package_policy_block(package: str) -> str | None:
-    """Return a structured policy block reason when a package is ineligible for automated mutation."""
-    if is_potentially_critical(package):
-        return "critical_package"
-    return None
+__all__ = [
+    "CRITICAL_PACKAGE_TOKENS",
+    "ActionPlan",
+    "WriteGuardResult",
+    "build_action_plan",
+    "check_package_policy_block",
+    "compute_local_profile_fingerprint",
+    "dump_package_state",
+    "is_potentially_critical",
+    "verify_imported_dump_for_writes",
+]
 
 
 def dump_package_state(
-    inventories: dict[str, ProfilePackageInventory],
+    inventories: Mapping[str, ProfilePackageInventory],
     profile: str,
     package: str,
 ) -> Literal["enabled", "disabled", "uninstalled", "absent", "unknown"]:
@@ -100,33 +96,29 @@ def _conflicting_pairs(report: AuditReport) -> set[tuple[str, str]]:
     return {key for key, count in counts.items() if count > 1}
 
 
-def _state_skip_reason(state: str) -> str:
-    return {
-        "disabled": "already_disabled",
-        "uninstalled": "already_uninstalled",
-        "absent": "absent_in_profile",
-    }.get(state, "unknown_state")
-
-
 def _eligibility_skip_reason(
     item: PackageFindingBase,
     conflict_keys: set[tuple[str, str]],
-    inventories: dict[str, ProfilePackageInventory],
+    inventories: Mapping[str, ProfilePackageInventory],
 ) -> str | None:
-    if (item.profile, item.package) in conflict_keys:
-        return "conflict"
-    policy_reason = check_package_policy_block(item.package)
-    if policy_reason is not None:
-        return policy_reason
-    state = dump_package_state(inventories, item.profile, item.package)
-    if state != "enabled":
-        return _state_skip_reason(state)
-    return None
+    decision = evaluate_package_eligibility(
+        package=item.package,
+        is_conflict=(item.profile, item.package) in conflict_keys,
+        package_state=dump_package_state(inventories, item.profile, item.package),
+    )
+    return decision.reason
 
 
-def build_action_plan(report: AuditReport, audit_dir: Path) -> ActionPlan:
+def build_action_plan(
+    report: AuditReport,
+    audit_dir: Path,
+    *,
+    capture: AuditCapture | None = None,
+) -> ActionPlan:
     """Apply deterministic eligibility and conflict checks independently of the AI model."""
-    inventories = load_profile_inventories(audit_dir)
+    inventories = (
+        capture.inventories if capture is not None else load_profile_inventories(audit_dir)
+    )
     conflicts = find_duplicate_or_conflicting_findings(report)
     conflict_keys = _conflicting_pairs(report)
 
