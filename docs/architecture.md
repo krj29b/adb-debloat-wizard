@@ -266,14 +266,14 @@ audits/
 
 ## 6. Quality Gate & CI Verification
 
-`scripts/quality_gate.py` runs six static gates concurrently before executing the offline `pytest` suite (`--cov=adb_debloat_wizard`, branch coverage enabled, `fail_under = 50` in `pyproject.toml`):
+`scripts/quality_gate.py` runs six static gates concurrently before executing the offline `pytest` suite (`--cov=adb_debloat_wizard`, branch coverage enabled, `fail_under = 80` in `pyproject.toml`):
 
 1. `ruff format --check` (`src`, `tests`, `scripts`, `wizard.py`)
 2. `ruff check` (including McCabe complexity `<= 10` and `PLW1510`)
 3. `pyright` (`typeCheckingMode = "standard"`)
 4. `radon cc` (every function/method/class in `src`, `wizard.py`, `scripts` must be Grade `A` or `B`)
 5. `unref` (dead code check)
-6. Locale parity & git hygiene (`100%` key parity across all `locales/*.yml`, every `t("...")` key in `src/` verified in `en.yml`, zero sensitive artifacts tracked in Git)
+6. Locale parity & git hygiene (`100%` key and `{placeholder}` parity across all `locales/*.yml`, every `t("...")` key and kwarg set in `src/` verified against `en.yml`, zero sensitive artifacts tracked in Git)
 
 `.github/workflows/ci.yml` executes `scripts/quality_gate.py` on `[ubuntu-latest, windows-latest]`, runs CLI `--help` smoke checks, and builds/installs a wheel inside an isolated temporary venv to verify packaged locales work outside the source checkout.
 

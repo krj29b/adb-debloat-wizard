@@ -4,9 +4,11 @@ import io
 import shutil
 import subprocess
 import tarfile
+import tomllib
 import zipfile
 from pathlib import Path
 
+import yaml
 from scripts import inspect_archives, quality_gate
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -239,3 +241,65 @@ def test_real_build_excludes_nested_markers_and_rejects_contaminated_copies(tmp_
         b"synthetic",
     )
     assert inspect_archives.inspect_archive(bad_sdist)
+
+
+def test_locale_parity_validates_placeholders_syntax_and_callsite_kwargs(tmp_path: Path) -> None:
+    locales = tmp_path / "locales"
+    src_dir = tmp_path / "src"
+    locales.mkdir()
+    src_dir.mkdir()
+
+    (locales / "en.yml").write_text(
+        'language_name: English\nmsg: "Hello {package} in {profile}"\n', encoding="utf-8"
+    )
+    (locales / "pl.yml").write_text(
+        'language_name: Polski\nmsg: "Witaj {package} w {profile}"\n', encoding="utf-8"
+    )
+    (src_dir / "sample.py").write_text(
+        "def ok(kw: dict[str, str]) -> str:\n"
+        '    return t("msg", package="p", profile="u0") + t("msg", **kw)\n',
+        encoding="utf-8",
+    )
+    errors, key_count, call_count = quality_gate._check_locale_parity(locales, src_dir)
+    assert errors == []
+    assert key_count == 2
+    assert call_count == 2
+
+    # 1. Mismatched placeholder in translation catalog
+    (locales / "pl.yml").write_text(
+        'language_name: Polski\nmsg: "Witaj {pakage} w {profile}"\n', encoding="utf-8"
+    )
+    bad_placeholder, _, _ = quality_gate._check_locale_parity(locales, src_dir)
+    assert any("pl.yml [msg]" in err for err in bad_placeholder)
+
+    # 2. Malformed format brace syntax
+    (locales / "pl.yml").write_text(
+        'language_name: Polski\nmsg: "Witaj {unclosed"\n', encoding="utf-8"
+    )
+    bad_syntax, _, _ = quality_gate._check_locale_parity(locales, src_dir)
+    assert any("invalid format string" in err for err in bad_syntax)
+
+    # 3. Call-site kwarg mismatch
+    (locales / "pl.yml").write_text(
+        'language_name: Polski\nmsg: "Witaj {package} w {profile}"\n', encoding="utf-8"
+    )
+    (src_dir / "sample.py").write_text('t("msg", wrong="x")\n', encoding="utf-8")
+    bad_kwargs, _, _ = quality_gate._check_locale_parity(locales, src_dir)
+    assert any("t('msg') kwargs" in err for err in bad_kwargs)
+
+
+def test_ci_workflow_covers_python_matrix_compat_doctor_and_dep_audit() -> None:
+    ci_text = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    ci = yaml.safe_load(ci_text)
+    jobs = ci["jobs"]
+    matrix = jobs["quality-gate"]["strategy"]["matrix"]
+    assert set(matrix["os"]) >= {"ubuntu-latest", "windows-latest"}
+    assert set(matrix["python-version"]) >= {"3.12", "3.13"}
+    assert jobs["quality-gate"]["env"]["UV_PYTHON"] == "${{ matrix.python-version }}"
+    assert "scripts/run_storage_compat.py" in ci_text
+    assert "wizard.py doctor" in ci_text
+    assert "dependency-audit" in jobs
+    assert "pip-audit" in ci_text
+
+    pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    assert int(pyproject["tool"]["coverage"]["report"]["fail_under"]) >= 80
