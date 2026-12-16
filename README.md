@@ -1,4 +1,6 @@
-# adb-debloat-wizard
+![ADB Debloat Wizard](.github/assets/banner.jpg)
+
+# ADB Debloat Wizard
 
 Interactive Android ADB privacy and bloatware audit wizard with multi-profile (Main + Shelter/Work) inspection, verified AI-assisted recommendations, reversible system hardening, and one-command rollback.
 
