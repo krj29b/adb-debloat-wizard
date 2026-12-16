@@ -23,6 +23,8 @@ uv run python scripts/select_tests.py --run
 
 For the offline Textual dashboard and browser, run `uv run pytest -q tests/test_tui_app.py tests/test_tui_history.py tests/test_history_cli.py tests/test_history_and_diff.py`. The two frontends share read-only history access and comparison rules.
 
+For shared audit stages and Textual consent, run `uv run pytest -q tests/test_audit_workflow.py tests/test_tui_audit.py tests/test_planner_and_privacy.py tests/test_llm_api.py tests/test_dlp.py`. These tests use synthetic dumps and fake providers to cover frozen inputs, retry redaction, cancellation, exports and stale progress.
+
 Run individual test files, classes, or methods directly with compact output (`pyproject.toml` already configures `--tb=short`):
 
 ```bash

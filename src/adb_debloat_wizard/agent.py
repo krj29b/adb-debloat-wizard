@@ -7,7 +7,6 @@ import os
 import re
 import shutil
 import subprocess
-import sys
 import tempfile
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass
@@ -15,7 +14,6 @@ from importlib.resources import files
 from pathlib import Path
 
 from pydantic import ValidationError
-from rich.panel import Panel
 
 from adb_debloat_wizard.capture import (
     AUDIT_CATEGORIES,
@@ -31,7 +29,7 @@ from adb_debloat_wizard.dlp import (
     prepare_proxy_transport,
     sanitize_prompt_with_dlp,
 )
-from adb_debloat_wizard.i18n import console, get_translator, t
+from adb_debloat_wizard.i18n import get_translator, t
 from adb_debloat_wizard.llm_api import (
     DEFAULT_BASE_URLS,
     ProviderConfigError,
@@ -45,6 +43,7 @@ from adb_debloat_wizard.models import (
     CliAgentConfig,
     DlpConfig,
 )
+from adb_debloat_wizard.progress import AuditControl, Progress
 
 __all__ = [
     "AUDIT_CATEGORIES",
@@ -221,6 +220,12 @@ def build_prompt(
         f"### JSON Schema\n{schema}\n\n"
         f"### Audit Data\n{resolved_bundle.rendered_bundle}\n"
     )
+    return _with_feedback(prompt, feedback_error, resolved_bundle)
+
+
+def _with_feedback(
+    prompt: str, feedback_error: str | None, resolved_bundle: FrozenAuditBundle
+) -> str:
     if feedback_error:
         safe_feedback = _scrub_redacted_values(feedback_error, resolved_bundle.redacted_values)
         prompt += (
@@ -385,23 +390,15 @@ def _should_local_sanitize(dlp_config: DlpConfig | None) -> bool:
 def _prepare_attempt_prompt(
     *,
     attempt: int,
-    base_prompt: Path | None,
-    audit_dir: Path,
+    raw_prompt: str,
     last_validation_error: str | None,
     bundle: FrozenAuditBundle,
-    prompt_template_text: str,
     dlp_config: DlpConfig | None,
     initial_sanitized_prompt: str | None,
 ) -> str:
     if attempt == 1 and initial_sanitized_prompt is not None:
         return initial_sanitized_prompt
-    prompt = build_prompt(
-        base_prompt,
-        audit_dir,
-        feedback_error=last_validation_error,
-        frozen_bundle=bundle,
-        prompt_template_text=prompt_template_text,
-    )
+    prompt = _with_feedback(raw_prompt, last_validation_error, bundle)
     if _should_local_sanitize(dlp_config):
         assert dlp_config is not None
         return sanitize_prompt_with_dlp(
@@ -424,27 +421,67 @@ def run_agent_with_retry(
     dlp_config: DlpConfig | None = None,
     initial_sanitized_prompt: str | None = None,
     proxy_config: ProxyTransportConfig | None = None,
+    raw_prompt: str | None = None,
+    control: AuditControl | None = None,
 ) -> AuditReport:
-    console.print(Panel.fit(t("step34.panel", agent=agent_name)))
-    if frozen_bundle is not None:
-        bundle = frozen_bundle
-    elif audit_capture is not None:
-        bundle = audit_capture.freeze_bundle(
-            exclude_categories=exclude_categories,
-            redact_fields=redact_fields,
-        )
-    else:
-        bundle = freeze_audit_bundle(
-            audit_dir,
-            exclude_categories=exclude_categories,
-            redact_fields=redact_fields,
-        )
-    prompt_template_text = resolve_prompt_path(base_prompt).read_text(encoding="utf-8").strip()
+    # Existing direct callers receive the CLI adapter. Workers pass their own control.
+    if control is None:
+        from adb_debloat_wizard.commands.progress import agent_progress
 
+        binary = agent_cfg.command[0] if isinstance(agent_cfg, CliAgentConfig) else agent_name
+        active = agent_progress(agent_name, binary)
+    else:
+        active = control
+    active.emit(Progress("analysis"))
+    bundle = frozen_bundle or (audit_capture or load_audit_capture(audit_dir)).freeze_bundle(
+        exclude_categories=exclude_categories, redact_fields=redact_fields
+    )
+    prompt = (
+        raw_prompt
+        if raw_prompt is not None
+        else build_prompt(base_prompt, audit_dir, frozen_bundle=bundle)
+    )
+    try:
+        return _analyze(
+            agent_cfg,
+            audit_dir,
+            retries,
+            audit_capture,
+            bundle,
+            prompt,
+            dlp_config,
+            initial_sanitized_prompt,
+            proxy_config,
+            active,
+        )
+    except (ProviderConfigError, DlpError, AnalysisFailed) as exc:
+        if control is not None:
+            raise
+        from adb_debloat_wizard.commands.progress import fail_analysis
+
+        fail_analysis(exc)
+
+
+class AnalysisFailed(RuntimeError):
+    """No attempt produced a validated report."""
+
+
+def _analyze(
+    agent_cfg: AgentConfig,
+    audit_dir: Path,
+    retries: int,
+    audit_capture: AuditCapture | None,
+    bundle: FrozenAuditBundle,
+    raw_prompt: str,
+    dlp_config: DlpConfig | None,
+    initial_sanitized_prompt: str | None,
+    proxy_config: ProxyTransportConfig | None,
+    control: AuditControl,
+) -> AuditReport:
     resolved_proxy = proxy_config
     last_validation_error: str | None = None
     for attempt in range(1, retries + 2):
-        console.print(t("step34.running", agent=agent_name, attempt=attempt, total=retries + 1))
+        control.emit(Progress("attempt", attempt, retries + 1))
 
         try:
             if (
@@ -453,16 +490,16 @@ def run_agent_with_retry(
                 and dlp_config.mode == "proxy-required"
             ):
                 resolved_proxy = prepare_proxy_transport(agent_cfg, dlp_config)
+            control.checkpoint()
             prompt = _prepare_attempt_prompt(
                 attempt=attempt,
-                base_prompt=base_prompt,
-                audit_dir=audit_dir,
+                raw_prompt=raw_prompt,
                 last_validation_error=last_validation_error,
                 bundle=bundle,
-                prompt_template_text=prompt_template_text,
                 dlp_config=dlp_config,
                 initial_sanitized_prompt=initial_sanitized_prompt,
             )
+            control.checkpoint()
             report = run_agent_once(
                 agent_cfg,
                 prompt,
@@ -470,18 +507,18 @@ def run_agent_with_retry(
                 audit_capture=audit_capture,
                 proxy_config=resolved_proxy,
             )
-            console.print(t("step34.validated"))
+            control.emit(Progress("validated"))
             return report
-        except (ProviderConfigError, DlpError) as exc:
-            console.print(f"[bold red]{exc}[/bold red]")
-            sys.exit(1)
+        except (ProviderConfigError, DlpError):
+            raise
         except TransientProviderError as exc:
-            console.print(t("step34.provider_error", attempt=attempt, error=exc))
+            timeout = (
+                agent_cfg.timeout_seconds
+                if isinstance(exc.__cause__, subprocess.TimeoutExpired)
+                else None
+            )
+            control.emit(Progress("provider_error", attempt, retries + 1, timeout=timeout))
         except (ValidationError, ValueError) as exc:
             last_validation_error = str(exc)
-            console.print(
-                t("step34.validation_error", attempt=attempt, error=last_validation_error)
-            )
-
-    console.print(f"[bold red]{t('errors.failed_report')}[/bold red]")
-    sys.exit(1)
+            control.emit(Progress("validation_error", attempt, retries + 1))
+    raise AnalysisFailed(t("errors.failed_report"))

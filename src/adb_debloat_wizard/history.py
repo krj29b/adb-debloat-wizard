@@ -159,10 +159,15 @@ def parse_prune_cutoff(raw: str) -> str:
     return parse_iso_timestamp_strict(text)
 
 
-def compute_prompt_template_hash(prompt_path: Path | None) -> str:
+def compute_prompt_template_hash(
+    prompt_path: Path | None, *, template_text: str | None = None
+) -> str:
     """Return the SHA-256 hex digest of the resolved audit prompt template."""
-    resolved = resolve_prompt_path(prompt_path)
-    content = resolved.read_text(encoding="utf-8")
+    content = (
+        template_text
+        if template_text is not None
+        else resolve_prompt_path(prompt_path).read_text(encoding="utf-8")
+    )
     return hashlib.sha256(content.encode("utf-8")).hexdigest()
 
 

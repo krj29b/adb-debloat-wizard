@@ -7,19 +7,15 @@ import json
 import re
 import shutil
 import subprocess
-import sys
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal, cast
 from uuid import uuid4
 
-import questionary
-from rich.panel import Panel
-
-from adb_debloat_wizard.i18n import console, t
+from adb_debloat_wizard.i18n import t
 from adb_debloat_wizard.models import (
     PACKAGE_PATTERN,
     AppOpMode,
@@ -33,6 +29,7 @@ from adb_debloat_wizard.models import (
     StandbyBucketRollbackEntry,
     UninstallUserRollbackEntry,
 )
+from adb_debloat_wizard.progress import AuditControl, Progress
 
 ADB_TIMEOUT_QUICK = 10.0
 ADB_TIMEOUT_PACKAGE = 30.0
@@ -113,8 +110,9 @@ def _looks_like_adb_error(text: str) -> bool:
 def find_adb() -> str:
     adb = shutil.which("adb")
     if not adb:
-        console.print(t("errors.adb_not_found"))
-        sys.exit(1)
+        from adb_debloat_wizard.commands.devices import missing_adb
+
+        missing_adb()
     return adb
 
 
@@ -196,19 +194,6 @@ def require_adb_device(adb: str, required_serial: str) -> str:
     )
 
 
-def _choose_ready_device(ready: list[str], status: object) -> str:
-    if len(ready) == 1:
-        serial = ready[0]
-        console.print(t("step1.connected", serial=serial))
-        return serial
-    if hasattr(status, "stop"):
-        status.stop()  # type: ignore[attr-defined]
-    chosen = questionary.select(t("step1.select_device"), choices=ready).ask()
-    if not chosen:
-        sys.exit(1)
-    return chosen
-
-
 def _filtered_adb_devices(adb: str, preferred_serial: str | None) -> list[tuple[str, str]]:
     devices = list_adb_devices(adb)
     if preferred_serial:
@@ -234,37 +219,38 @@ def _check_wait_timeout(
     )
 
 
-def _update_wait_status(
-    status: object,
-    devices: list[tuple[str, str]],
-    announced_state: str | None,
-) -> str:
-    unauthorized = any(state == "unauthorized" for _, state in devices)
-    next_state = "unauthorized" if unauthorized else "empty"
-    if announced_state != next_state and hasattr(status, "update"):
-        status.update(t("step1.unauthorized" if unauthorized else "step1.no_device"))  # type: ignore[attr-defined]
-    return next_state
-
-
 def wait_for_adb_device(
     adb: str,
     preferred_serial: str | None = None,
     max_wait_seconds: float | None = None,
 ) -> str:
-    console.print(Panel.fit(t("step1.panel")))
+    from adb_debloat_wizard.commands.devices import pick_device
 
-    announced_state: str | None = None
+    return pick_device(adb, preferred_serial, max_wait_seconds)
+
+
+def wait_for_ready_devices(
+    adb: str,
+    preferred_serial: str | None = None,
+    max_wait_seconds: float | None = None,
+    *,
+    waiting: Callable[[list[tuple[str, str]]], None] | None = None,
+    control: AuditControl | None = None,
+) -> list[str]:
+    """Discover candidates without choosing a target or invoking a terminal prompt."""
+    active = control or AuditControl()
     started = time.monotonic()
-    with console.status(t("step1.waiting"), spinner="dots") as status:
-        while True:
-            devices = _filtered_adb_devices(adb, preferred_serial)
-            ready = [serial for serial, state in devices if state == "device"]
-            if ready:
-                return _choose_ready_device(ready, status)
-
-            _check_wait_timeout(started, max_wait_seconds, preferred_serial, devices)
-            announced_state = _update_wait_status(status, devices, announced_state)
-            time.sleep(1.5)
+    while True:
+        active.checkpoint()
+        devices = _filtered_adb_devices(adb, preferred_serial)
+        active.checkpoint()
+        ready = [serial for serial, state in devices if state == "device"]
+        if ready:
+            return ready
+        _check_wait_timeout(started, max_wait_seconds, preferred_serial, devices)
+        if waiting:
+            waiting(devices)
+        active.cancelled.wait(1.5)
 
 
 def compute_profile_package_fingerprint(
@@ -859,8 +845,19 @@ def build_rollback_adb_commands(entry: RollbackEntry) -> list[list[str]]:
     return [build_rollback_adb_args(entry)]
 
 
-def dump_android_state(adb: str, serial: str, out_dir: Path, *, exclusive: bool = False) -> Path:
-    console.print(Panel.fit(t("step2.panel", out_dir=out_dir)))
+def dump_android_state(
+    adb: str,
+    serial: str,
+    out_dir: Path,
+    *,
+    exclusive: bool = False,
+    control: AuditControl | None = None,
+) -> Path:
+    if control is None:
+        from adb_debloat_wizard.commands.progress import dump_progress
+
+        control = dump_progress(out_dir)
+    control.emit(Progress("dump"))
     out_dir.mkdir(parents=True, exist_ok=not exclusive)
 
     users_raw = run_adb(
@@ -874,6 +871,7 @@ def dump_android_state(adb: str, serial: str, out_dir: Path, *, exclusive: bool 
     profile_coverage: dict[str, Literal["complete", "partial", "unknown"]] = {}
     package_versions: dict[str, dict[str, int]] = {}
     for uid in user_ids:
+        control.emit(Progress("profile", profiles=(f"u{uid}",)))
         count, fp = _dump_profile_packages(adb, serial, uid, out_dir)
         profile_label = f"u{uid}"
         fingerprints[profile_label] = fp
@@ -886,6 +884,7 @@ def dump_android_state(adb: str, serial: str, out_dir: Path, *, exclusive: bool 
             if versions:
                 package_versions[profile_label] = versions
 
+    control.emit(Progress("services"))
     services_raw = run_adb(
         adb, ["shell", "dumpsys", "activity", "services"], serial=serial, timeout=ADB_TIMEOUT_DUMP
     )
@@ -895,11 +894,16 @@ def dump_android_state(adb: str, serial: str, out_dir: Path, *, exclusive: bool 
         "\n".join(services) + ("\n" if services else ""), encoding="utf-8"
     )
 
+    control.checkpoint()
     _dump_device_admins(adb, serial, out_dir)
+    control.checkpoint()
     _dump_special_access(adb, serial, user_ids, out_dir)
+    control.checkpoint()
     _dump_privacy_settings(adb, serial, out_dir)
+    control.checkpoint()
     android_version, build_fingerprint = read_device_os_metadata(adb, serial)
 
+    control.checkpoint()
     meta = DumpMetadata(
         device_serial=serial,
         created_at=datetime.now(UTC).isoformat(),
@@ -911,10 +915,12 @@ def dump_android_state(adb: str, serial: str, out_dir: Path, *, exclusive: bool 
     )
     (out_dir / "dump_meta.json").write_text(meta.model_dump_json(indent=2), encoding="utf-8")
 
-    if empty_profiles:
-        console.print(t("step2.empty_profiles_warning", profiles=", ".join(empty_profiles)))
-
-    console.print(
-        t("step2.done", profiles=", ".join(f"u{u}" for u in user_ids), services=len(services))
+    control.emit(
+        Progress(
+            "dumped",
+            profiles=tuple(f"u{u}" for u in user_ids),
+            empty_profiles=tuple(empty_profiles),
+            services=len(services),
+        )
     )
     return out_dir

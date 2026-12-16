@@ -54,6 +54,8 @@ Override the AI agent, model, or UI language at runtime:
 uv run wizard.py audit --agent openai --model gpt-4.1-mini --lang pl
 ```
 
+To review an existing dump in Textual, run `uv run wizard.py tui --skip-dump ./android_audit`. Check the destination and data summary before choosing **Send for analysis**. **Cancel** has initial focus. Successful runs save JSON and Markdown in a new directory under `audits/` and leave the input files, device and history unchanged.
+
 ### 2. Apply reversible privacy hardening (no root)
 
 Interactively toggle system-wide privacy settings (Quad9 Private DNS, disable background Wi-Fi/BLE scanning, hide sensitive lockscreen notifications, disable crash reporting) with prior values saved for rollback:
