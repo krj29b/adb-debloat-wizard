@@ -61,7 +61,7 @@ This runbook documents the release authority setup, release workflow, schema com
 
 ## 4. Schema Compatibility & Downgrade Policy
 
-- **Independent version numbers**: Application version (`pyproject.toml`), SQLite history schema (`CURRENT_SCHEMA_VERSION = 1`), and Recovery JSON schema (`RECOVERY_SCHEMA_VERSION = 2`) evolve independently.
+- **Independent version numbers**: Application version (`pyproject.toml`), SQLite history schema (`CURRENT_SCHEMA_VERSION = 2`), and Recovery JSON schema (`RECOVERY_SCHEMA_VERSION = 2`) evolve independently.
 - **Preserving user data across upgrades/downgrades**:
   - `audits/recovery/rollback_*.json` files remain readable across upgrades (legacy v1 files migrate safely with a one-time `.v1.bak` backup).
   - If an older application build refuses to open a SQLite history database created by a newer schema (`SchemaVersionError`), **never edit `PRAGMA user_version`**. Preserve the existing `history.sqlite3` and `installation.key` untouched, and restore a verified compatible backup (`db backup`) into a separate path (`--db`).

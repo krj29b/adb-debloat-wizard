@@ -36,7 +36,7 @@ from adb_debloat_wizard.models import (
     StandbyBucketRollbackEntry,
     UninstallUserRollbackEntry,
 )
-from adb_debloat_wizard.planner import check_package_policy_block, is_potentially_critical
+from adb_debloat_wizard.policy import check_package_policy_block, is_potentially_critical
 from adb_debloat_wizard.recovery import RecoveryJournal
 
 

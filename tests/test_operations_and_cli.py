@@ -703,3 +703,156 @@ def test_a04_private_dns_preflight_blocks_partial_unknown_and_reports_step2_fail
     summary = recovery.execute_rollback_record("adb", rec, res_partial.recovery_path)
     assert summary.is_complete is True
     assert settings_state["private_dns_mode"] == "opportunistic"
+
+
+def test_background_location_appop_and_captive_portal_hardening(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _forbid_prompts(monkeypatch)
+    assert "ACCESS_BACKGROUND_LOCATION" in adb.APPOPS_RESTRICT_OPS
+
+    captive_opt = next(
+        opt for opt in adb.HARDENING_OPTIONS if opt.id == "captive_portal_grapheneos"
+    )
+    assert all(key != "captive_portal_mode" for _ns, key, _val in captive_opt.settings)
+
+    writes: list[list[str]] = []
+
+    def fake_run_adb_result(
+        _adb: str, args: list[str], serial: str | None = None, timeout: float = 10.0
+    ) -> adb.AdbCommandResult:
+        cmd = " ".join(args)
+        if cmd == "devices":
+            return adb.AdbCommandResult(0, "List of devices attached\nDEV1\tdevice\n", "")
+        if cmd == "shell settings get global captive_portal_http_url":
+            return adb.AdbCommandResult(0, "null\n", "")
+        if cmd == "shell settings list global":
+            return adb.AdbCommandResult(0, "wifi_on=1\n", "")
+        if cmd == "shell settings get global captive_portal_https_url":
+            return adb.AdbCommandResult(1, "", "SecurityException: denied")
+        if cmd.startswith("shell settings put "):
+            writes.append(args)
+            return adb.AdbCommandResult(0, "", "")
+        return adb.AdbCommandResult(0, "", "")
+
+    monkeypatch.setattr(adb, "run_adb_result", fake_run_adb_result)
+    res = operations.apply_hardening_options("adb", "DEV1", [captive_opt], tmp_path / "rec_cap")
+    assert writes == []
+    assert res.recovery_path is None
+    assert [r.status for r in res.results] == ["skipped_unknown", "skipped_unknown"]
+
+
+def test_doctor_command_readonly_and_exit_codes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import shutil
+    import sys
+
+    from adb_debloat_wizard import storage
+    from adb_debloat_wizard.commands import doctor
+    from adb_debloat_wizard.storage import database, identity
+
+    i18n.set_language("en")
+    monkeypatch.setenv("ADB_DEBLOAT_WIZARD_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.delenv("ADB_DEBLOAT_WIZARD_KEY_PATH", raising=False)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+
+    missing_db = tmp_path / "data" / "missing_history.sqlite3"
+    missing_rec = tmp_path / "missing_recovery"
+    monkeypatch.setattr(shutil, "which", lambda _bin: None)
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "adb-debloat-wizard",
+            "doctor",
+            "--db",
+            str(missing_db),
+            "--recovery-dir",
+            str(missing_rec),
+        ],
+    )
+    cli.main()
+    out = capsys.readouterr().out
+    assert "ADB Debloat Wizard Diagnostics" in out
+    assert not missing_db.exists()
+    assert not database.resolve_key_path().exists()
+
+    # API key secret value must never be echoed in doctor output
+    secret = "sk-secret-doctor-canary-value"
+    monkeypatch.setenv("OPENAI_API_KEY", secret)
+    cfg_path = tmp_path / "cfg.yml"
+    cfg_path.write_text(
+        "language: en\nactive_agent: openai\nagents:\n"
+        "  openai:\n    kind: openai_compat\n    model: gpt-4.1-mini\n    api_key_env: OPENAI_API_KEY\n",
+        encoding="utf-8",
+    )
+    checks = doctor.run_doctor_checks(
+        config_path=cfg_path,
+        agent_override=None,
+        db_override=missing_db,
+        recovery_dir=missing_rec,
+        which_fn=lambda name: f"/usr/bin/{name}",
+    )
+    assert all(chk.status == "ok" for chk in checks)
+    assert all(secret not in chk.detail for chk in checks)
+
+    # Healthy initialized DB + valid recovery journal -> exit 0
+    healthy_db = tmp_path / "healthy.sqlite3"
+    key = identity.load_or_create_installation_key(tmp_path / "healthy.key", db_path=healthy_db)
+    assert key
+    conn, _ = database.connect_read_write(healthy_db)
+    try:
+        storage.ensure_schema(conn, db_path=healthy_db)
+    finally:
+        conn.close()
+    rec_dir = tmp_path / "rec_dir"
+    rec_dir.mkdir()
+    rec_file = rec_dir / "rollback_20261215_010101_abcdef123456.json"
+    rec_file.write_text(
+        models.RollbackRecord(
+            device_serial="DEV1",
+            created_at="2026-12-15T01:01:01+00:00",
+            entries=[],
+        ).model_dump_json(),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "adb-debloat-wizard",
+            "doctor",
+            "--config",
+            str(cfg_path),
+            "--db",
+            str(healthy_db),
+            "--recovery-dir",
+            str(rec_dir),
+        ],
+    )
+    cli.main()
+    capsys.readouterr()
+
+    # Missing explicit config or corrupt DB -> exit 1
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["adb-debloat-wizard", "doctor", "--config", str(tmp_path / "nope.yml")],
+    )
+    with pytest.raises(SystemExit) as exc_cfg:
+        cli.main()
+    assert exc_cfg.value.code == 1
+    capsys.readouterr()
+
+    corrupt_db = tmp_path / "corrupt.sqlite3"
+    corrupt_db.write_bytes(b"not a sqlite file")
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["adb-debloat-wizard", "doctor", "--db", str(corrupt_db)],
+    )
+    with pytest.raises(SystemExit) as exc_db:
+        cli.main()
+    assert exc_db.value.code == 1

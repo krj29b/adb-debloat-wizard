@@ -9,7 +9,7 @@ Back to [README.md](../README.md) · See also [Configuration](configuration.md) 
 ## Global Options
 
 ```bash
-uv run wizard.py [--version] [--lang LANG] {audit,harden,rollback,devices,history,show,diff,db} ...
+uv run wizard.py [--version] [--lang LANG] {audit,harden,rollback,doctor,devices,history,show,diff,import,db} ...
 ```
 
 | Option | Description |
@@ -64,6 +64,7 @@ Included options (all unchecked by default):
 - Hide sensitive notifications on lock screen (`secure.lock_screen_allow_private_notifications=0`)
 - Disable automatic app crash reporting (`global.send_action_app_error=0`)
 - Enable Private DNS via Quad9 DoT (`dns.quad9.net`)
+- Use GrapheneOS privacy-friendly captive portal endpoint (`global.captive_portal_{http,https}_url`)
 
 ---
 
@@ -88,6 +89,26 @@ uv run wizard.py rollback [OPTIONS] [FILE]
 | `0` | All entries restored (including verified idempotent no-ops), `--dry-run`, or user-cancelled. |
 | `1` | Missing/invalid rollback file, missing `adb`, or target device serial unavailable/mismatched. |
 | `2` | Rollback finished incomplete (one or more entries `failed`, `conflict`, or `uncertain`). |
+
+---
+
+## `doctor`
+
+Run strictly read-only diagnostics covering the Python runtime/package version, configuration source, active AI provider readiness (without making network calls or echoing secrets), `adb` availability in `PATH`, SQLite history database health (creating neither a database nor an identity key), and `audits/recovery/` journal validity.
+
+```bash
+uv run wizard.py doctor [--lang LANG] [--config PATH] [--agent NAME] [--db PATH] [--recovery-dir DIR]
+```
+
+| Option | Default | Description |
+| :--- | :--- | :--- |
+| `--lang LANG` | From `config.yml` (`en`) | Override UI language. |
+| `--config PATH` | Per-user `config.yml` or bundled defaults | Validate a specific configuration file. |
+| `--agent NAME` | `active_agent` in `config.yml` | Check a specific configured agent instead of `active_agent`. |
+| `--db PATH` | Per-user default | Inspect a specific SQLite history database read-only. |
+| `--recovery-dir DIR` | `audits/recovery` | Scan a specific directory for `rollback_*.json` files. |
+
+Exits `0` when all checks are `OK` or `WARN` (for example, missing `adb` or unset optional API key in offline workflows) and `1` on `ERROR` (missing explicit `--config`, invalid configuration, unknown agent, or unreadable/corrupt SQLite database).
 
 ---
 

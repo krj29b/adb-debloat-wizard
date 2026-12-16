@@ -5,11 +5,11 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 from uuid import uuid4
 
 from adb_debloat_wizard import __version__
@@ -23,6 +23,9 @@ from adb_debloat_wizard.models import (
     load_known_profiles,
     load_profile_inventories,
 )
+
+if TYPE_CHECKING:
+    from adb_debloat_wizard.capture import AuditCapture
 
 type ProfileCoverage = Literal["complete", "partial", "unknown"]
 type PackageState = Literal["enabled", "disabled", "uninstalled", "unknown"]
@@ -240,25 +243,41 @@ def _inventory_signals(inventory: ProfilePackageInventory | None) -> tuple[bool,
     return has_required, has_partial
 
 
+def _package_file_flags(
+    audit_dir: Path,
+    profile_label: str,
+    file_presence: Collection[str] | None,
+) -> tuple[bool, bool]:
+    required = ("enabled", "disabled", "all_uninstalled")
+    if file_presence is not None:
+        return (
+            all(suffix in file_presence for suffix in required),
+            any(suffix in file_presence for suffix in (*required, "3rdparty")),
+        )
+    return (
+        all((audit_dir / f"packages_{profile_label}_{suffix}.txt").exists() for suffix in required),
+        any(
+            (audit_dir / f"packages_{profile_label}_{suffix}.txt").exists()
+            for suffix in (*required, "3rdparty")
+        ),
+    )
+
+
 def _determine_profile_coverage(
     audit_dir: Path,
     profile_label: str,
     inventory: ProfilePackageInventory | None,
     dump_meta: DumpMetadata | None = None,
+    file_presence: Collection[str] | None = None,
 ) -> ProfileCoverage:
-    required = ("enabled", "disabled", "all_uninstalled")
     recorded_quality = dump_meta.profile_coverage.get(profile_label) if dump_meta else None
-    has_all_required = all(
-        (audit_dir / f"packages_{profile_label}_{suffix}.txt").exists() for suffix in required
+    has_all_required, has_any_pkg_file = _package_file_flags(
+        audit_dir, profile_label, file_presence
     )
     has_required_pkgs, has_partial_signals = _inventory_signals(inventory)
     if has_all_required:
         return _coverage_with_all_required(has_required_pkgs, has_partial_signals, recorded_quality)
 
-    has_any_pkg_file = any(
-        (audit_dir / f"packages_{profile_label}_{suffix}.txt").exists()
-        for suffix in (*required, "3rdparty")
-    )
     if has_any_pkg_file:
         if recorded_quality == "unknown" and not (has_required_pkgs or has_partial_signals):
             return "unknown"
@@ -280,10 +299,17 @@ def _build_profile_packages(
     profile_id: int,
     inventory: ProfilePackageInventory | None,
     finding_packages: set[str],
+    version_codes: dict[str, int] | None = None,
 ) -> tuple[PackageSnapshot, ...]:
+    versions = version_codes or {}
     if inventory is None:
         return tuple(
-            PackageSnapshot(profile_id=profile_id, package=pkg, state="unknown")
+            PackageSnapshot(
+                profile_id=profile_id,
+                package=pkg,
+                state="unknown",
+                version_code=versions.get(pkg),
+            )
             for pkg in sorted(finding_packages)
         )
     all_pkgs = inventory.all_known_packages() | finding_packages
@@ -292,6 +318,7 @@ def _build_profile_packages(
             profile_id=profile_id,
             package=pkg,
             state=_package_state_from_inventory(pkg, inventory),
+            version_code=versions.get(pkg),
         )
         for pkg in sorted(all_pkgs)
     )
@@ -366,6 +393,47 @@ def compute_import_digest(
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
+def _resolve_optional_str(explicit: str | None, fallback: str | None) -> str | None:
+    return explicit if explicit is not None else fallback
+
+
+def _build_profile_snapshots(
+    audit_dir: Path,
+    findings: tuple[FindingSnapshot, ...],
+    dump_meta: DumpMetadata | None,
+    capture: AuditCapture | None,
+) -> tuple[ProfileSnapshot, ...]:
+    inventories = (
+        capture.inventories if capture is not None else load_profile_inventories(audit_dir)
+    )
+    known_labels = capture.known_profiles if capture is not None else load_known_profiles(audit_dir)
+    findings_by_profile: dict[int, set[str]] = {}
+    for item in findings:
+        findings_by_profile.setdefault(item.profile_id, set()).add(item.package)
+
+    profile_ids = (
+        {normalize_profile_id(lbl) for lbl in inventories}
+        | {normalize_profile_id(lbl) for lbl in known_labels}
+        | set(findings_by_profile)
+    )
+    profiles: list[ProfileSnapshot] = []
+    for pid in sorted(profile_ids):
+        label = f"u{pid}"
+        inventory = inventories.get(label)
+        presence = (
+            capture.profile_file_presence.get(label, frozenset()) if capture is not None else None
+        )
+        coverage = _determine_profile_coverage(
+            audit_dir, label, inventory, dump_meta=dump_meta, file_presence=presence
+        )
+        version_codes = dump_meta.package_versions.get(label) if dump_meta is not None else None
+        packages = _build_profile_packages(
+            pid, inventory, findings_by_profile.get(pid, set()), version_codes=version_codes
+        )
+        profiles.append(ProfileSnapshot(profile_id=pid, coverage=coverage, packages=packages))
+    return tuple(profiles)
+
+
 def build_audit_snapshot(
     audit_dir: Path,
     report: AuditReport,
@@ -381,9 +449,16 @@ def build_audit_snapshot(
     build_fingerprint: str | None = None,
     include_reasons: bool = False,
     extra_findings: Sequence[FindingSnapshot] = (),
+    capture: AuditCapture | None = None,
 ) -> AuditSnapshot:
     """Build an immutable AuditSnapshot from a dump directory and validated AuditReport."""
-    dump_meta = _load_dump_metadata(audit_dir)
+    dump_meta = capture.dump_meta if capture is not None else _load_dump_metadata(audit_dir)
+    resolved_android_version = _resolve_optional_str(
+        android_version, dump_meta.android_version if dump_meta is not None else None
+    )
+    resolved_build_fingerprint = _resolve_optional_str(
+        build_fingerprint, dump_meta.build_fingerprint if dump_meta is not None else None
+    )
     resolved_captured = _resolve_captured_at(audit_dir, captured_at, source, dump_meta=dump_meta)
     resolved_recorded = (
         parse_iso_timestamp_strict(recorded_at)
@@ -392,34 +467,14 @@ def build_audit_snapshot(
     )
     raw_findings = [*_extract_report_findings(report), *extra_findings]
     findings = normalize_findings(raw_findings, include_reasons=include_reasons)
-
-    inventories = load_profile_inventories(audit_dir)
-    known_labels = load_known_profiles(audit_dir)
-    findings_by_profile: dict[int, set[str]] = {}
-    for item in findings:
-        findings_by_profile.setdefault(item.profile_id, set()).add(item.package)
-
-    profile_ids = (
-        {normalize_profile_id(lbl) for lbl in inventories}
-        | {normalize_profile_id(lbl) for lbl in known_labels}
-        | set(findings_by_profile)
-    )
-    profiles: list[ProfileSnapshot] = []
-    for pid in sorted(profile_ids):
-        label = f"u{pid}"
-        inventory = inventories.get(label)
-        coverage = _determine_profile_coverage(audit_dir, label, inventory, dump_meta=dump_meta)
-        packages = _build_profile_packages(pid, inventory, findings_by_profile.get(pid, set()))
-        profiles.append(ProfileSnapshot(profile_id=pid, coverage=coverage, packages=packages))
-
-    profile_tuple = tuple(profiles)
+    profile_tuple = _build_profile_snapshots(audit_dir, findings, dump_meta, capture)
     digest = (
         compute_import_digest(
             captured_at=resolved_captured,
             profiles=profile_tuple,
             findings=findings,
-            android_version=android_version,
-            build_fingerprint=build_fingerprint,
+            android_version=resolved_android_version,
+            build_fingerprint=resolved_build_fingerprint,
             provider=provider,
             model=model,
             prompt_template_hash=prompt_template_hash,
@@ -435,8 +490,8 @@ def build_audit_snapshot(
         source=source,
         import_digest=digest,
         wizard_version=__version__,
-        android_version=android_version,
-        build_fingerprint=build_fingerprint,
+        android_version=resolved_android_version,
+        build_fingerprint=resolved_build_fingerprint,
         provider=provider,
         model=model,
         prompt_template_hash=prompt_template_hash,

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated, Literal, Self
@@ -126,9 +126,10 @@ class ProfilePackageInventory:
         )
 
 
-def _read_package_list_file(path: Path) -> set[str]:
+def parse_package_list_text(raw: str) -> set[str]:
+    """Parse `pm list packages` text into package names."""
     pkgs: set[str] = set()
-    for line in path.read_text(encoding="utf-8").splitlines():
+    for line in raw.splitlines():
         if line.startswith("package:"):
             pkg = line.removeprefix("package:").strip()
             if pkg:
@@ -136,15 +137,16 @@ def _read_package_list_file(path: Path) -> set[str]:
     return pkgs
 
 
-def _read_services_by_profile(audit_dir: Path) -> dict[str, set[str]]:
-    by_profile: dict[str, set[str]] = {}
-    services_file = audit_dir / "running_services.txt"
-    if not services_file.exists():
-        return by_profile
+def _read_package_list_file(path: Path) -> set[str]:
+    return parse_package_list_text(path.read_text(encoding="utf-8"))
 
+
+def parse_services_by_profile_text(raw: str) -> dict[str, set[str]]:
+    """Parse running_services.txt content into per-profile package sets."""
+    by_profile: dict[str, set[str]] = {}
     svc_re = re.compile(r"^(u\d+)\s+([a-zA-Z0-9_]+(?:\.[a-zA-Z0-9_]+)+)/")
     client_re = re.compile(r"\bc:([a-zA-Z0-9_]+(?:\.[a-zA-Z0-9_]+)+)\b")
-    for line in services_file.read_text(encoding="utf-8").splitlines():
+    for line in raw.splitlines():
         m = svc_re.match(line.strip())
         if not m:
             continue
@@ -152,6 +154,18 @@ def _read_services_by_profile(audit_dir: Path) -> dict[str, set[str]]:
         pkgs.add(m.group(2))
         pkgs.update(client_re.findall(line))
     return by_profile
+
+
+def _read_services_by_profile(audit_dir: Path) -> dict[str, set[str]]:
+    services_file = audit_dir / "running_services.txt"
+    if not services_file.exists():
+        return {}
+    return parse_services_by_profile_text(services_file.read_text(encoding="utf-8"))
+
+
+def parse_known_profiles_text(raw: str) -> set[str]:
+    """Parse users_ids.txt content into normalized profile labels (e.g. 'u0')."""
+    return {f"u{token}" for token in re.findall(r"\b\d+\b", raw)}
 
 
 def load_profile_inventories(audit_dir: Path) -> dict[str, ProfilePackageInventory]:
@@ -210,7 +224,7 @@ def load_known_profiles(audit_dir: Path) -> set[str]:
     users_file = audit_dir / "users_ids.txt"
     if not users_file.exists():
         return set()
-    return {f"u{token}" for token in re.findall(r"\b\d+\b", users_file.read_text(encoding="utf-8"))}
+    return parse_known_profiles_text(users_file.read_text(encoding="utf-8"))
 
 
 def _collect_known_profiles(audit_dir: Path) -> set[str]:
@@ -218,7 +232,7 @@ def _collect_known_profiles(audit_dir: Path) -> set[str]:
 
 
 def _check_profiles_exist(
-    all_items: Sequence[PackageFindingBase], known_profiles: set[str]
+    all_items: Sequence[PackageFindingBase], known_profiles: Collection[str]
 ) -> None:
     if not known_profiles:
         return
@@ -232,8 +246,8 @@ def _check_profiles_exist(
 def _validate_findings_against_dump(
     all_items: Sequence[PackageFindingBase],
     safe_items: Sequence[SafePackageFinding],
-    packages_by_profile: dict[str, set[str]],
-    known_profiles: set[str],
+    packages_by_profile: Mapping[str, Collection[str]],
+    known_profiles: Collection[str],
 ) -> None:
     _check_profiles_exist(all_items, known_profiles)
 
@@ -287,7 +301,18 @@ class AuditReport(BaseModel):
 
     @model_validator(mode="after")
     def verify_against_dump(self, info: ValidationInfo) -> AuditReport:
-        audit_dir: Path | None = (info.context or {}).get("audit_dir")
+        context = info.context or {}
+        capture = context.get("audit_capture")
+        if capture is not None:
+            _validate_findings_against_dump(
+                [*self.safe_to_disable, *self.move_to_shelter, *self.manual_review],
+                self.safe_to_disable,
+                capture.packages_by_profile,
+                capture.known_profiles,
+            )
+            return self
+
+        audit_dir: Path | None = context.get("audit_dir")
         if audit_dir is None:
             return self
 
@@ -310,6 +335,9 @@ class DumpMetadata(BaseModel):
     profile_coverage: dict[str, Literal["complete", "partial", "unknown"]] = Field(
         default_factory=dict
     )
+    android_version: str | None = None
+    build_fingerprint: str | None = None
+    package_versions: dict[str, dict[str, int]] = Field(default_factory=dict)
 
     @field_validator("device_serial")
     @classmethod
