@@ -21,6 +21,8 @@ uv run python scripts/select_tests.py --run
 
 ## Direct targeted invocation
 
+For the offline Textual dashboard, run `uv run pytest -q tests/test_tui_app.py tests/test_history_cli.py`. The two frontends share read-only history access.
+
 Run individual test files, classes, or methods directly with compact output (`pyproject.toml` already configures `--tb=short`):
 
 ```bash

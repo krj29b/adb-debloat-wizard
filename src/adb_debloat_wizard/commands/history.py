@@ -25,18 +25,15 @@ from adb_debloat_wizard.presentation import (
 )
 from adb_debloat_wizard.recovery import EXIT_ERROR
 from adb_debloat_wizard.storage import (
-    CURRENT_SCHEMA_VERSION,
     BackupExistsError,
     PrunePreview,
     PruneResult,
     PruneSelectionChangedError,
     SaveSnapshotResult,
-    SchemaVersionError,
     StorageError,
     backup_database,
     check_database,
     compute_serial_hmac,
-    connect_read_only,
     connect_read_write,
     ensure_schema,
     execute_prune,
@@ -45,7 +42,6 @@ from adb_debloat_wizard.storage import (
     list_audits,
     list_devices,
     list_recovery_index,
-    load_installation_key_readonly,
     load_or_create_installation_key,
     preview_prune,
     resolve_db_path,
@@ -54,32 +50,7 @@ from adb_debloat_wizard.storage import (
     save_audit_snapshot,
     sync_recovery_index,
 )
-
-
-def _missing_key_hint(db_override: Path | None) -> Path | None:
-    db_path = resolve_db_path(db_override)
-    key_path = resolve_key_path(data_dir=db_path.parent if db_override is not None else None)
-    try:
-        key = load_installation_key_readonly(key_path)
-    except StorageError:
-        return key_path
-    return key_path if key is None else None
-
-
-def _open_readonly_checked(db_override: Path | None) -> sqlite3.Connection:
-    db_path = resolve_db_path(db_override)
-    conn = connect_read_only(db_path)
-    try:
-        row = conn.execute("PRAGMA user_version").fetchone()
-        version = int(row[0]) if row is not None else 0
-        if version > CURRENT_SCHEMA_VERSION:
-            raise SchemaVersionError(
-                f"Database schema version {version} is newer than supported v{CURRENT_SCHEMA_VERSION}."
-            )
-    except Exception:
-        conn.close()
-        raise
-    return conn
+from adb_debloat_wizard.storage.browse import browse_history, missing_key_hint
 
 
 def run_devices_command(args: argparse.Namespace) -> None:
@@ -88,12 +59,12 @@ def run_devices_command(args: argparse.Namespace) -> None:
         print_devices_table([])
         return
     try:
-        with closing(_open_readonly_checked(args.db)) as conn:
+        with browse_history(args.db) as conn:
             devices = list_devices(conn)
     except (StorageError, sqlite3.Error, OSError) as exc:
         console.print(t("history.db_error", error=exc))
         sys.exit(EXIT_ERROR)
-    print_devices_table(devices, missing_key_path=_missing_key_hint(args.db))
+    print_devices_table(devices, missing_key_path=missing_key_hint(args.db))
 
 
 def run_history_command(args: argparse.Namespace) -> None:
@@ -102,12 +73,12 @@ def run_history_command(args: argparse.Namespace) -> None:
         print_history_table([])
         return
     try:
-        with closing(_open_readonly_checked(args.db)) as conn:
+        with browse_history(args.db) as conn:
             audits = list_audits(conn, device_id=args.device, limit=args.limit)
     except (StorageError, sqlite3.Error, OSError, ValueError) as exc:
         console.print(t("history.db_error", error=exc))
         sys.exit(EXIT_ERROR)
-    print_history_table(audits, missing_key_path=_missing_key_hint(args.db))
+    print_history_table(audits, missing_key_path=missing_key_hint(args.db))
 
 
 def run_show_command(args: argparse.Namespace) -> None:
@@ -116,12 +87,12 @@ def run_show_command(args: argparse.Namespace) -> None:
         console.print(t("history.db_not_found", path=db_path))
         sys.exit(EXIT_ERROR)
     try:
-        with closing(_open_readonly_checked(args.db)) as conn:
+        with browse_history(args.db) as conn:
             stored = get_audit_snapshot(conn, args.audit_id)
     except (StorageError, sqlite3.Error, OSError) as exc:
         console.print(t("history.db_error", error=exc))
         sys.exit(EXIT_ERROR)
-    print_audit_detail(stored, missing_key_path=_missing_key_hint(args.db))
+    print_audit_detail(stored, missing_key_path=missing_key_hint(args.db))
 
 
 def _validate_diff_args(args: argparse.Namespace) -> bool:
@@ -139,7 +110,7 @@ def run_diff_command(args: argparse.Namespace) -> None:
         console.print(t("diff.invalid_args"))
         sys.exit(EXIT_ERROR)
     try:
-        with closing(_open_readonly_checked(args.db)) as conn:
+        with browse_history(args.db) as conn:
             if args.last:
                 assert args.device is not None
                 before, after = get_latest_two_audits(conn, args.device)
@@ -194,7 +165,7 @@ def _run_db_backup(args: argparse.Namespace) -> None:
 
 
 def _preview_prune_readonly(args: argparse.Namespace, cutoff: str | None) -> PrunePreview:
-    with closing(_open_readonly_checked(args.db)) as ro_conn:
+    with browse_history(args.db) as ro_conn:
         return preview_prune(
             ro_conn,
             device_id=args.device,
@@ -355,7 +326,7 @@ def _run_db_recovery_index(args: argparse.Namespace) -> None:
         console.print(t("history.db_not_found", path=db_path))
         sys.exit(EXIT_ERROR)
     try:
-        with closing(_open_readonly_checked(args.db)) as conn:
+        with browse_history(args.db) as conn:
             entries = list_recovery_index(conn, device_id=args.device, limit=args.limit)
     except (StorageError, sqlite3.Error, OSError) as exc:
         console.print(t("history.db_error", error=exc))

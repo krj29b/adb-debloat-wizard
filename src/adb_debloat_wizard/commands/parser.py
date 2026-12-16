@@ -175,5 +175,9 @@ def parse_args() -> argparse.Namespace:
     _add_history_parsers(sub)
     _add_db_parser(sub)
     _add_doctor_parser(sub)
+    tui = sub.add_parser("tui", help=t("cli.tui_help"))
+    tui.add_argument("--lang", default=argparse.SUPPRESS, help=t("cli.lang_help"))
+    tui.add_argument("--config", type=Path, help=t("cli.config_help"))
+    tui.add_argument("--db", type=Path, help=t("cli.db_help"))
 
     return parser.parse_args()

@@ -84,6 +84,9 @@ Save pre-change audit snapshots locally (opt-out by default) to inspect past run
 # Opt in for this audit run
 uv run wizard.py audit --history
 
+# Browse the 20 most recent audits in a read-only terminal dashboard
+uv run wizard.py tui
+
 # Browse recorded devices and audits offline (no phone or adb needed)
 uv run wizard.py devices
 uv run wizard.py history --device DEVICE_ID --limit 20
@@ -128,7 +131,7 @@ uv run wizard.py audit --exclude-category device_admins --redact private_dns_spe
 
 | Guide | Contents |
 | :--- | :--- |
-| [CLI Reference & Audit Workflow](docs/cli-reference.md) | Complete options (`--version`, `audit`, `harden`, `rollback`, `devices`, `history`, `show`, `diff`, `db`) and the 6-step workflow |
+| [CLI Reference & Audit Workflow](docs/cli-reference.md) | Complete options (`--version`, `audit`, `harden`, `rollback`, `doctor`, `tui`, `devices`, `history`, `show`, `diff`, `import`, `db`) and the 6-step workflow |
 | [Configuration, Prompts & Localization](docs/configuration.md) | Config precedence (`--config` → per-user → bundled defaults), `config.yml` fields, custom `prompt.md`, and locales |
 | [Recovery Guarantees & Local History](docs/recovery-and-history.md) | Rollback drift/conflict rules, override fidelity, checkpoints, schema compatibility, per-OS SQLite/key paths, backups & key recovery |
 | [Privacy Notice](PRIVACY.md) | Data sent to AI providers, minimization flags, and local storage boundaries |
