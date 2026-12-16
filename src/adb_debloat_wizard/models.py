@@ -36,7 +36,8 @@ type StandbyBucket = Literal[
 type SettingNamespace = Literal["global", "secure", "system"]
 type EntryStatus = Literal["pending", "completed", "failed", "uncertain", "rolled_back", "conflict"]
 type PackageEnabledOverride = Literal["default", "enabled", "unknown"]
-type DlpMode = Literal["off", "sanitize-required"]
+type DlpMode = Literal["off", "sanitize-required", "proxy-required"]
+type DlpProxyExpectedMode = Literal["dlp-only", "combined"]
 
 
 class CliAgentConfig(BaseModel):
@@ -84,6 +85,10 @@ class DlpConfig(BaseModel):
     policy_file: str | None = None
     timeout_seconds: int = Field(default=30, ge=5, le=300)
     max_output_bytes: int = Field(default=5_000_000, ge=65_536, le=50_000_000)
+    proxy_url: str = Field(default="http://127.0.0.1:8080", min_length=1)
+    ca_bundle: str | None = None
+    proxy_expected_mode: DlpProxyExpectedMode = "dlp-only"
+    proxy_local_sanitize: bool = True
 
 
 class WrapperConfig(BaseModel):

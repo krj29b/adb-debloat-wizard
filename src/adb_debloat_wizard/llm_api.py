@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import os
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import httpx
 
 from adb_debloat_wizard.i18n import t
 from adb_debloat_wizard.models import ApiAgentConfig
+
+if TYPE_CHECKING:
+    from adb_debloat_wizard.dlp import ProxyTransportConfig
 
 DEFAULT_BASE_URLS: dict[str, str] = {
     "openai_compat": "https://api.openai.com/v1",
@@ -47,6 +50,33 @@ def _sanitize_error_text(text: str, api_key: str | None) -> str:
     return cleaned
 
 
+def build_provider_url(agent: ApiAgentConfig) -> str:
+    """Build the target endpoint URL for an API agent."""
+    base = (agent.base_url or DEFAULT_BASE_URLS[agent.kind]).rstrip("/")
+    if agent.kind == "openai_compat":
+        return f"{base}/chat/completions"
+    if agent.kind == "anthropic":
+        return f"{base}/v1/messages"
+    return f"{base}/models/{agent.model}:generateContent"
+
+
+def _build_httpx_client(
+    timeout_seconds: int,
+    transport: httpx.BaseTransport | None,
+    proxy_config: ProxyTransportConfig | None,
+) -> httpx.Client:
+    if transport is not None:
+        return httpx.Client(timeout=float(timeout_seconds), transport=transport)
+    if proxy_config is not None:
+        return httpx.Client(
+            timeout=float(timeout_seconds),
+            proxy=proxy_config.proxy_url,
+            verify=proxy_config.ssl_context,
+            trust_env=False,
+        )
+    return httpx.Client(timeout=float(timeout_seconds))
+
+
 def _post_json(
     url: str,
     headers: dict[str, str],
@@ -54,11 +84,19 @@ def _post_json(
     timeout_seconds: int,
     api_key: str | None,
     transport: httpx.BaseTransport | None = None,
+    proxy_config: ProxyTransportConfig | None = None,
 ) -> dict[str, Any]:
     try:
-        with httpx.Client(timeout=float(timeout_seconds), transport=transport) as client:
+        with _build_httpx_client(timeout_seconds, transport, proxy_config) as client:
             resp = client.post(url, headers=headers, json=payload)
     except httpx.HTTPError as exc:
+        if proxy_config is not None and isinstance(exc, (httpx.ProxyError, httpx.ConnectError)):
+            from adb_debloat_wizard.dlp import DlpError
+
+            raise DlpError(
+                "proxy_connection_failed",
+                t("errors.dlp_proxy_connection_failed"),
+            ) from exc
         msg = _sanitize_error_text(str(exc), api_key)
         raise TransientProviderError(t("errors.api_network_error", error=msg)) from exc
 
@@ -80,9 +118,9 @@ def _call_openai_compat(
     prompt: str,
     api_key: str | None,
     transport: httpx.BaseTransport | None = None,
+    proxy_config: ProxyTransportConfig | None = None,
 ) -> str:
-    base = (agent.base_url or DEFAULT_BASE_URLS["openai_compat"]).rstrip("/")
-    url = f"{base}/chat/completions"
+    url = build_provider_url(agent)
     headers = {"Content-Type": "application/json", **agent.extra_headers}
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
@@ -96,7 +134,15 @@ def _call_openai_compat(
     if agent.structured_output:
         payload["response_format"] = {"type": "json_object"}
 
-    data = _post_json(url, headers, payload, agent.timeout_seconds, api_key, transport=transport)
+    data = _post_json(
+        url,
+        headers,
+        payload,
+        agent.timeout_seconds,
+        api_key,
+        transport=transport,
+        proxy_config=proxy_config,
+    )
     choices = data.get("choices")
     if not isinstance(choices, list) or not choices:
         raise ValueError("OpenAI-compatible API response missing 'choices'")
@@ -111,9 +157,9 @@ def _call_anthropic(
     prompt: str,
     api_key: str | None,
     transport: httpx.BaseTransport | None = None,
+    proxy_config: ProxyTransportConfig | None = None,
 ) -> str:
-    base = (agent.base_url or DEFAULT_BASE_URLS["anthropic"]).rstrip("/")
-    url = f"{base}/v1/messages"
+    url = build_provider_url(agent)
     headers = {
         "Content-Type": "application/json",
         "anthropic-version": ANTHROPIC_VERSION,
@@ -129,7 +175,15 @@ def _call_anthropic(
         "messages": [{"role": "user", "content": prompt}],
     }
 
-    data = _post_json(url, headers, payload, agent.timeout_seconds, api_key, transport=transport)
+    data = _post_json(
+        url,
+        headers,
+        payload,
+        agent.timeout_seconds,
+        api_key,
+        transport=transport,
+        proxy_config=proxy_config,
+    )
     blocks = data.get("content")
     if not isinstance(blocks, list) or not blocks:
         raise ValueError("Anthropic API response missing 'content' blocks")
@@ -157,9 +211,9 @@ def _call_gemini(
     prompt: str,
     api_key: str | None,
     transport: httpx.BaseTransport | None = None,
+    proxy_config: ProxyTransportConfig | None = None,
 ) -> str:
-    base = (agent.base_url or DEFAULT_BASE_URLS["gemini"]).rstrip("/")
-    url = f"{base}/models/{agent.model}:generateContent"
+    url = build_provider_url(agent)
     headers = {"Content-Type": "application/json", **agent.extra_headers}
     if api_key:
         headers["x-goog-api-key"] = api_key
@@ -176,7 +230,15 @@ def _call_gemini(
         "generationConfig": gen_cfg,
     }
 
-    data = _post_json(url, headers, payload, agent.timeout_seconds, api_key, transport=transport)
+    data = _post_json(
+        url,
+        headers,
+        payload,
+        agent.timeout_seconds,
+        api_key,
+        transport=transport,
+        proxy_config=proxy_config,
+    )
     return _extract_gemini_text(data)
 
 
@@ -184,11 +246,16 @@ def call_llm_api(
     agent: ApiAgentConfig,
     prompt: str,
     transport: httpx.BaseTransport | None = None,
+    proxy_config: ProxyTransportConfig | None = None,
 ) -> str:
     """Send prompt to the configured LLM HTTP API and return the raw text response."""
     api_key = _resolve_api_key(agent)
     if agent.kind == "openai_compat":
-        return _call_openai_compat(agent, prompt, api_key, transport=transport)
+        return _call_openai_compat(
+            agent, prompt, api_key, transport=transport, proxy_config=proxy_config
+        )
     if agent.kind == "anthropic":
-        return _call_anthropic(agent, prompt, api_key, transport=transport)
-    return _call_gemini(agent, prompt, api_key, transport=transport)
+        return _call_anthropic(
+            agent, prompt, api_key, transport=transport, proxy_config=proxy_config
+        )
+    return _call_gemini(agent, prompt, api_key, transport=transport, proxy_config=proxy_config)

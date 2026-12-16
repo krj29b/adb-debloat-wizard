@@ -18,7 +18,12 @@ from pydantic import ValidationError
 
 from adb_debloat_wizard import PACKAGE_NAME, __version__
 from adb_debloat_wizard.config import ConfigNotFoundError, load_config_text, load_wrapper_config
-from adb_debloat_wizard.dlp import DlpError, resolve_dlp_executable, resolve_dlp_policy_file
+from adb_debloat_wizard.dlp import (
+    DlpError,
+    prepare_proxy_transport,
+    resolve_dlp_executable,
+    resolve_dlp_policy_file,
+)
 from adb_debloat_wizard.i18n import t
 from adb_debloat_wizard.models import ApiAgentConfig, CliAgentConfig, WrapperConfig
 from adb_debloat_wizard.presentation import print_doctor_report
@@ -247,10 +252,42 @@ def _check_recovery_dir(recovery_dir: Path) -> DoctorCheck:
     )
 
 
-def _check_dlp(cfg: WrapperConfig) -> DoctorCheck:
+def _check_dlp_proxy(cfg: WrapperConfig, agent_override: str | None) -> DoctorCheck:
+    label = t("doctor.check_dlp")
+    agent_name = agent_override or cfg.active_agent
+    if agent_name not in cfg.agents:
+        return DoctorCheck(
+            name=label,
+            status="error",
+            detail=t(
+                "doctor.detail_provider_unknown",
+                agent=agent_name,
+                available=", ".join(cfg.agents),
+            ),
+        )
+    try:
+        proxy_cfg = prepare_proxy_transport(cfg.agents[agent_name], cfg.dlp)
+        if cfg.dlp.proxy_local_sanitize:
+            resolve_dlp_policy_file(cfg.dlp.policy_file)
+    except DlpError as exc:
+        return DoctorCheck(name=label, status="error", detail=str(exc))
+    return DoctorCheck(
+        name=label,
+        status="ok",
+        detail=t(
+            "doctor.detail_dlp_proxy_ok",
+            proxy_url=proxy_cfg.proxy_url,
+            proxy_mode=proxy_cfg.verified_mode,
+        ),
+    )
+
+
+def _check_dlp(cfg: WrapperConfig, agent_override: str | None = None) -> DoctorCheck:
     label = t("doctor.check_dlp")
     if cfg.dlp.mode == "off":
         return DoctorCheck(name=label, status="ok", detail=t("doctor.detail_dlp_off"))
+    if cfg.dlp.mode == "proxy-required":
+        return _check_dlp_proxy(cfg, agent_override)
     try:
         exe = resolve_dlp_executable(cfg.dlp.executable)
         policy = resolve_dlp_policy_file(cfg.dlp.policy_file)
@@ -281,7 +318,7 @@ def run_doctor_checks(
     checks.append(config_check)
     if cfg is not None:
         checks.append(_check_provider(cfg, agent_override, which_fn))
-        checks.append(_check_dlp(cfg))
+        checks.append(_check_dlp(cfg, agent_override))
     checks.append(_check_adb(which_fn))
     checks.append(_check_history_db(db_override))
     checks.append(_check_recovery_dir(recovery_dir))
