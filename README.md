@@ -84,7 +84,7 @@ Save pre-change audit snapshots locally (opt-out by default) to inspect past run
 # Opt in for this audit run
 uv run wizard.py audit --history
 
-# Browse the 20 most recent audits in a read-only terminal dashboard
+# Open recent audits, or press D to browse a device and C to compare audits
 uv run wizard.py tui
 
 # Browse recorded devices and audits offline (no phone or adb needed)

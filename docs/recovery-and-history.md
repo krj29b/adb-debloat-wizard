@@ -34,6 +34,12 @@ Local history lets you inspect past snapshots and compare package/state changes 
 - **Dry-run & imported dumps**: `audit --dry-run` skips history persistence unless `--history` is explicitly passed. `audit --skip-dump ...` is never auto-saved.
 - **Non-fatal persistence**: Snapshots are saved once in a short `BEGIN IMMEDIATE` transaction after report validation and export (`audit_result.json` / `audit_result.md`). If optional history persistence fails, exported reports are kept and a warning is shown without blocking the session.
 
+### Compare saved audits offline
+
+Run `uv run wizard.py tui`, press **D**, and open the device. Highlight the earlier audit, press **C**, and open the later audit. The comparison follows the selected order and uses the same rules as `diff BEFORE_ID AFTER_ID`. A package missing under incomplete coverage is marked uncertain. A profile absent from the second capture is marked unavailable.
+
+Open a package row to inspect saved findings. A missing reason means the explanation was omitted from storage. Browsing and comparing snapshots never authorizes a live change or creates a recovery record.
+
 ### Storage & Key Locations
 
 One SQLite database and one separate installation key are stored per operating-system user with owner-only permissions where supported:

@@ -26,7 +26,16 @@ uv run wizard.py tui
 uv run wizard.py tui --lang pl --config ./config.yml --db ./history.sqlite3
 ```
 
-Open the read-only dashboard in an interactive terminal. It shows the resolved SQLite path, the configured history preference and up to 20 recent audits, newest first. Use the arrow keys to inspect full audit and device IDs, **R** to refresh and **Q** to quit. Use `history` for redirected output.
+Open the read-only dashboard in an interactive terminal. It shows the resolved SQLite path, the configured history preference and up to 20 recent audits, newest first. Press **Enter** on a recent audit to open its snapshot. Press **D** to browse all devices, then **Enter** on a device for its full audit history.
+
+| Key | Action |
+| --- | --- |
+| **↑** / **↓**, **Enter** | Select and open a row. In a snapshot or comparison, open the full details, including on narrow terminals. |
+| **/** | Search the current list, including full IDs and details. **Enter** returns to the results. **Esc** while typing clears the search. |
+| **S**, **V** | Cycle through sort columns and reverse the selected order. Clicking a column heading also sorts. |
+| **C** | From the device's audit list or an open snapshot, use that audit as **Before**. Select a different audit from the same device and press **Enter** for **After**. |
+| **Esc** | Go back to the previous view with its search, selection and scroll position. |
+| **R**, **Q** | Refresh the current list or quit. Use `history` for redirected output. |
 
 The dashboard works offline without ADB or an AI provider. Opening it does not enable history, initialize a database, migrate records or create an installation key. To record a future live audit, use `audit --history`. If you selected a custom database, pass the same `--db` path to both commands.
 

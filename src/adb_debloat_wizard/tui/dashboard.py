@@ -7,10 +7,12 @@ from pathlib import Path
 import yaml
 
 from adb_debloat_wizard.config import load_wrapper_config
+from adb_debloat_wizard.diff import DiffDeviceMismatchError
 from adb_debloat_wizard.history import AuditSummary
 from adb_debloat_wizard.i18n import t
 from adb_debloat_wizard.storage import (
     DatabaseLockedError,
+    RecordNotFoundError,
     SchemaVersionError,
     StorageError,
     list_audits,
@@ -33,22 +35,32 @@ def history_preference(config: Path | None) -> str:
     return t("tui.enabled") if enabled else t("tui.disabled")
 
 
+READ_ERRORS = (StorageError, sqlite3.Error, OSError, ValueError)
+
+
+def read_error(exc: Exception) -> str:
+    if isinstance(exc, FileNotFoundError):
+        return t("tui.missing")
+    if isinstance(exc, SchemaVersionError):
+        return t("tui.newer")
+    if isinstance(exc, RecordNotFoundError):
+        return t("tui.stale")
+    if isinstance(exc, DiffDeviceMismatchError):
+        return t("tui.mismatch")
+    if isinstance(exc, DatabaseLockedError) or getattr(exc, "sqlite_errorcode", None) in (
+        sqlite3.SQLITE_BUSY,
+        sqlite3.SQLITE_LOCKED,
+    ):
+        return t("tui.locked")
+    return t("tui.unreadable")
+
+
 def recent_audits(db: Path | None) -> RecentAudits:
     try:
         with browse_history(db) as conn:
             rows = tuple(list_audits(conn, limit=20))
-    except FileNotFoundError:
-        return RecentAudits(t("tui.missing"), show_save_hint=True)
-    except SchemaVersionError:
-        return RecentAudits(t("tui.newer"))
-    except DatabaseLockedError:
-        return RecentAudits(t("tui.locked"))
-    except sqlite3.Error as exc:
-        if getattr(exc, "sqlite_errorcode", None) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
-            return RecentAudits(t("tui.locked"))
-        return RecentAudits(t("tui.unreadable"))
-    except (StorageError, OSError, ValueError):
-        return RecentAudits(t("tui.unreadable"))
+    except READ_ERRORS as exc:
+        return RecentAudits(read_error(exc), show_save_hint=isinstance(exc, FileNotFoundError))
 
     if not rows:
         return RecentAudits(t("history.no_audits"), show_save_hint=True)

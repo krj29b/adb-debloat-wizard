@@ -21,7 +21,7 @@ uv run python scripts/select_tests.py --run
 
 ## Direct targeted invocation
 
-For the offline Textual dashboard, run `uv run pytest -q tests/test_tui_app.py tests/test_history_cli.py`. The two frontends share read-only history access.
+For the offline Textual dashboard and browser, run `uv run pytest -q tests/test_tui_app.py tests/test_tui_history.py tests/test_history_cli.py tests/test_history_and_diff.py`. The two frontends share read-only history access and comparison rules.
 
 Run individual test files, classes, or methods directly with compact output (`pyproject.toml` already configures `--tb=short`):
 

@@ -7,7 +7,7 @@
 | `wizard.py` | Standalone PEP 723 CLI launcher |
 | `src/adb_debloat_wizard/cli.py` | Thin CLI entrypoint and compatibility facade |
 | `src/adb_debloat_wizard/commands/` | Subcommand parsers and handlers (`parser.py`, `audit.py`, `actions.py`, `history.py`, `doctor.py`) |
-| `src/adb_debloat_wizard/tui/` | Lazily loaded Textual dashboard, recent audit summaries and keyboard navigation |
+| `src/adb_debloat_wizard/tui/` | Lazily loaded Textual dashboard, device and audit navigation in `browser.py`, read-only snapshot and diff tables in `history_view.py` |
 | `src/adb_debloat_wizard/storage/browse.py` | Read-only connection and key checks shared by the CLI and dashboard |
 | `src/adb_debloat_wizard/operations.py` | Prompt-free disable, uninstall, restrict, and hardening workflows |
 | `src/adb_debloat_wizard/presentation.py` | Rich terminal UI and Markdown report rendering |
