@@ -10,6 +10,7 @@ from __future__ import annotations
 import ast
 import json
 import re
+import string
 import subprocess
 import sys
 import time
@@ -109,44 +110,119 @@ def _radon_gate() -> GateResult:
     )
 
 
-def _collect_t_keys(source_dir: Path) -> set[str]:
-    keys: set[str] = set()
+_FORMATTER = string.Formatter()
+
+
+def _extract_placeholders(template: str) -> set[str]:
+    fields: set[str] = set()
+    for _, field_name, _, _ in _FORMATTER.parse(template):
+        if field_name is not None:
+            fields.add(field_name.split(".", 1)[0].split("[", 1)[0])
+    return fields
+
+
+def _parse_catalog_placeholders(
+    locale_name: str, data: dict[str, object]
+) -> tuple[dict[str, set[str]], list[str]]:
+    placeholders: dict[str, set[str]] = {}
+    errors: list[str] = []
+    for key, value in data.items():
+        try:
+            placeholders[str(key)] = _extract_placeholders(str(value))
+        except ValueError as exc:
+            errors.append(f"{locale_name} [{key}]: invalid format string ({exc})")
+    return placeholders, errors
+
+
+def _extract_t_call(py_file: Path, node: ast.Call) -> tuple[Path, int, str, set[str] | None] | None:
+    if (
+        isinstance(node.func, ast.Name)
+        and node.func.id == "t"
+        and node.args
+        and isinstance(node.args[0], ast.Constant)
+        and isinstance(node.args[0].value, str)
+    ):
+        has_splat = any(kw.arg is None for kw in node.keywords)
+        kwargs = None if has_splat else {kw.arg for kw in node.keywords if kw.arg is not None}
+        return py_file, node.lineno, node.args[0].value, kwargs
+    return None
+
+
+def _collect_t_calls(source_dir: Path) -> list[tuple[Path, int, str, set[str] | None]]:
+    calls: list[tuple[Path, int, str, set[str] | None]] = []
     for py_file in sorted(source_dir.rglob("*.py")):
         tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
         for node in ast.walk(tree):
-            if (
-                isinstance(node, ast.Call)
-                and isinstance(node.func, ast.Name)
-                and node.func.id == "t"
-                and node.args
-                and isinstance(node.args[0], ast.Constant)
-                and isinstance(node.args[0].value, str)
-            ):
-                keys.add(node.args[0].value)
-    return keys
+            if isinstance(node, ast.Call):
+                extracted = _extract_t_call(py_file, node)
+                if extracted is not None:
+                    calls.append(extracted)
+    return calls
 
 
-def _check_locale_parity(locales_dir: Path) -> tuple[list[str], int, int]:
+def _check_t_call_kwargs(
+    calls: list[tuple[Path, int, str, set[str] | None]],
+    en_keys: set[str],
+    en_placeholders: dict[str, set[str]],
+) -> list[str]:
+    errors: list[str] = []
+    missing_keys = sorted({key for _, _, key, _ in calls if key not in en_keys})
+    if missing_keys:
+        errors.append(f"src/ references t() keys missing from en.yml: {missing_keys}")
+    for py_file, lineno, key, passed in calls:
+        if key not in en_keys or passed is None:
+            continue
+        expected = en_placeholders.get(key, set())
+        if passed != expected:
+            errors.append(
+                f"{py_file.name}:{lineno} t({key!r}) kwargs {sorted(passed)} != "
+                f"en.yml placeholders {sorted(expected)}"
+            )
+    return errors
+
+
+def _compare_locale_catalog(
+    locale_name: str,
+    data: dict[str, object],
+    en_keys: set[str],
+    en_placeholders: dict[str, set[str]],
+) -> list[str]:
+    keys = set(data.keys())
+    errors: list[str] = []
+    missing = sorted(en_keys - keys)
+    extra = sorted(keys - en_keys)
+    if missing:
+        errors.append(f"{locale_name}: missing keys: {missing}")
+    if extra:
+        errors.append(f"{locale_name}: extra keys not in en.yml: {extra}")
+
+    placeholders, parse_errors = _parse_catalog_placeholders(locale_name, data)
+    errors.extend(parse_errors)
+    for key in sorted(keys & en_keys):
+        if key in placeholders and placeholders[key] != en_placeholders.get(key, set()):
+            errors.append(
+                f"{locale_name} [{key}]: placeholders {sorted(placeholders[key])} != "
+                f"en.yml {sorted(en_placeholders.get(key, set()))}"
+            )
+    return errors
+
+
+def _check_locale_parity(
+    locales_dir: Path, source_dir: Path | None = None
+) -> tuple[list[str], int, int]:
     en_data = yaml.safe_load((locales_dir / "en.yml").read_text(encoding="utf-8")) or {}
     en_keys = set(en_data.keys())
-    errors: list[str] = []
+    en_placeholders, errors = _parse_catalog_placeholders("en.yml", en_data)
 
     for locale_path in sorted(locales_dir.glob("*.yml")):
+        if locale_path.name == "en.yml":
+            continue
         data = yaml.safe_load(locale_path.read_text(encoding="utf-8")) or {}
-        keys = set(data.keys())
-        missing = sorted(en_keys - keys)
-        extra = sorted(keys - en_keys)
-        if missing:
-            errors.append(f"{locale_path.name}: missing keys: {missing}")
-        if extra:
-            errors.append(f"{locale_path.name}: extra keys not in en.yml: {extra}")
+        errors.extend(_compare_locale_catalog(locale_path.name, data, en_keys, en_placeholders))
 
-    used_keys = _collect_t_keys(ROOT / "src")
-    missing_in_en = sorted(used_keys - en_keys)
-    if missing_in_en:
-        errors.append(f"src/ references t() keys missing from en.yml: {missing_in_en}")
-
-    return errors, len(en_keys), len(used_keys)
+    calls = _collect_t_calls(ROOT / "src" if source_dir is None else source_dir)
+    errors.extend(_check_t_call_kwargs(calls, en_keys, en_placeholders))
+    return errors, len(en_keys), len(calls)
 
 
 def _check_git_hygiene() -> list[str]:
@@ -178,7 +254,7 @@ def _locale_and_hygiene_gate() -> GateResult:
         return GateResult(name, 1, "\n".join(errors) + "\n", "", time.monotonic() - t0)
 
     summary = (
-        f"PASS: {len(list(locales_dir.glob('*.yml')))} locales in 100% parity "
+        f"PASS: {len(list(locales_dir.glob('*.yml')))} locales in 100% key & placeholder parity "
         f"({en_count} keys, {used_count} t() calls verified), 0 sensitive files tracked.\n"
     )
     return GateResult(name, 0, summary, "", time.monotonic() - t0)

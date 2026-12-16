@@ -15,12 +15,16 @@ concurrency:
 
 jobs:
   quality-gate:
-    name: Quality gate (${{ matrix.os }})
+    name: Quality gate (${{ matrix.os }} / Python ${{ matrix.python-version }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
+        python-version: ["3.12", "3.13"]
+
+    env:
+      UV_PYTHON: ${{ matrix.python-version }}
 
     steps:
       - name: Checkout repository
@@ -31,17 +35,40 @@ jobs:
       - name: Install uv
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
 
-      - name: Install Python (from .python-version)
-        run: uv python install
+      - name: Install Python (${{ matrix.python-version }})
+        run: uv python install ${{ matrix.python-version }}
 
       - name: Install dependencies
         run: |
           uv lock --check
           uv sync --frozen --group dev
 
-      # Full gate: ruff format/lint, pyright, radon (A/B), unref, locale parity, pytest.
+      # Full gate: ruff format/lint, pyright, radon (A/B), unref, locale key+placeholder parity, pytest.
       - name: Quality gate
         run: uv run --frozen python scripts/quality_gate.py
+
+      - name: Storage and recovery compatibility suite
+        shell: python
+        run: |
+          import subprocess, tempfile
+          from pathlib import Path
+
+          with tempfile.TemporaryDirectory() as tmp:
+              out = Path(tmp) / "compat-summary.json"
+              subprocess.run(
+                  [
+                      "uv",
+                      "run",
+                      "--frozen",
+                      "python",
+                      "scripts/run_storage_compat.py",
+                      "--os",
+                      "${{ matrix.os }}-py${{ matrix.python-version }}",
+                      "--output",
+                      str(out),
+                  ],
+                  check=True,
+              )
 
       - name: CLI smoke check
         run: |
@@ -50,11 +77,12 @@ jobs:
           uv run wizard.py --lang pl --help
           uv run wizard.py audit --help
           uv run wizard.py rollback --help
+          uv run wizard.py doctor
 
       - name: Build and smoke-test both distributions
         shell: python
         run: |
-          import subprocess, tempfile
+          import os, subprocess, tempfile
           from pathlib import Path
 
           with tempfile.TemporaryDirectory() as tmp:
@@ -79,6 +107,32 @@ jobs:
                       [
                           "uv", "run", "--frozen", "python", "scripts/smoke_distribution.py",
                           "--artifact", str(archive),
+                          "--python", os.environ["UV_PYTHON"],
                       ],
                       check=True,
                   )
+
+  dependency-audit:
+    name: Dependency vulnerability audit
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+
+      - name: Install Python (from .python-version)
+        run: uv python install
+
+      - name: Audit locked runtime dependencies (pip-audit)
+        run: |
+          req="$(mktemp)"
+          trap 'rm -f "$req"' EXIT
+          uv export --frozen --no-emit-project --no-dev -o "$req"
+          uvx pip-audit --strict --disable-pip --require-hashes --progress-spinner off -r "$req"
