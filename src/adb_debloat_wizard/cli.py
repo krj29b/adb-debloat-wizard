@@ -181,6 +181,11 @@ def main() -> None:
     if getattr(args, "lang", None):
         set_language(args.lang)
 
+    if args.command == "tui":
+        from adb_debloat_wizard.tui import run_dashboard
+
+        run_dashboard(args.config, args.db)
+        return
     if args.command == "rollback":
         run_rollback(args.file, dry_run=args.dry_run)
         return

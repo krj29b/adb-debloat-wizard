@@ -9,13 +9,26 @@ Back to [README.md](../README.md) · See also [Configuration](configuration.md) 
 ## Global Options
 
 ```bash
-uv run wizard.py [--version] [--lang LANG] {audit,harden,rollback,doctor,devices,history,show,diff,import,db} ...
+uv run wizard.py [--version] [--lang LANG] {audit,harden,rollback,doctor,tui,devices,history,show,diff,import,db} ...
 ```
 
 | Option | Description |
 | :--- | :--- |
 | `--version` | Show the installed `adb-debloat-wizard` version and exit. |
 | `--lang LANG` | UI and report language code (`en`, `pl`, `de`, `fr`, `it`, `es`). Overrides `language` in `config.yml`. |
+
+---
+
+## `tui`
+
+```bash
+uv run wizard.py tui
+uv run wizard.py tui --lang pl --config ./config.yml --db ./history.sqlite3
+```
+
+Open the read-only dashboard in an interactive terminal. It shows the resolved SQLite path, the configured history preference and up to 20 recent audits, newest first. Use the arrow keys to inspect full audit and device IDs, **R** to refresh and **Q** to quit. Use `history` for redirected output.
+
+The dashboard works offline without ADB or an AI provider. Opening it does not enable history, initialize a database, migrate records or create an installation key. To record a future live audit, use `audit --history`. If you selected a custom database, pass the same `--db` path to both commands.
 
 ---
 

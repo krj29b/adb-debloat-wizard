@@ -6,6 +6,7 @@
 #   "pyyaml>=6.0",
 #   "rich>=13.9",
 #   "questionary>=2.0",
+#   "textual>=8.2,<9",
 # ]
 # ///
 """Standalone PEP 723 launcher for adb-debloat-wizard."""

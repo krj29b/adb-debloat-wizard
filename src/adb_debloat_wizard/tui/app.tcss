@@ -1,0 +1,86 @@
+Screen {
+    background: #101923;
+    color: #e0e9f2;
+}
+
+#banner {
+    height: 3;
+    background: #193247;
+    padding: 1 2;
+}
+
+#title {
+    width: 1fr;
+    text-style: bold;
+}
+
+#mode {
+    width: auto;
+    color: #78ebcc;
+    text-style: bold;
+}
+
+#overview, #history {
+    padding: 1 2 0 2;
+}
+
+#overview {
+    height: auto;
+}
+
+.heading {
+    text-style: bold;
+    color: #78ebcc;
+}
+
+#path, #details, #hint {
+    color: #b6cadd;
+}
+
+#preference {
+    margin-top: 1;
+}
+
+#notice {
+    color: #ffce8a;
+    margin-top: 1;
+}
+
+#hint {
+    margin-top: 1;
+}
+
+#audits {
+    height: 1fr;
+    margin-top: 1;
+    border: tall #294459;
+}
+
+#audits:focus {
+    border: tall #78ebcc;
+}
+
+#audits > .datatable--cursor {
+    color: #101923;
+    background: #78ebcc;
+    text-style: bold;
+}
+
+#details {
+    padding: 0 1;
+    height: auto;
+    margin-bottom: 1;
+}
+
+Footer {
+    background: #193247;
+}
+
+Screen.compact #banner {
+    height: 1;
+    padding: 0 2;
+}
+
+Screen.compact #preference, Screen.compact #notice, Screen.compact #details {
+    margin: 0;
+}
