@@ -6,8 +6,9 @@
 |---|---|
 | `wizard.py` | Standalone PEP 723 CLI launcher |
 | `src/adb_debloat_wizard/cli.py` | Thin CLI entrypoint and compatibility facade |
-| `src/adb_debloat_wizard/commands/` | Subcommand parsers and handlers (`parser.py`, `audit.py`, `actions.py`, `history.py`, `doctor.py`, `devices.py`, `progress.py`) |
-| `src/adb_debloat_wizard/tui/` | Lazily loaded Textual dashboard, navigation in `browser.py`, snapshot and diff tables in `history_view.py`, imported audit consent and workers in `audit.py` |
+| `src/adb_debloat_wizard/commands/` | Subcommand parsers and handlers (`parser.py`, `audit.py`, `actions.py`, `history.py`, `doctor.py`) |
+| `src/adb_debloat_wizard/tui/` | Lazily loaded Textual dashboard, navigation in `browser.py`, snapshot and diff tables in `history_view.py` |
+| `tui/devices.py`, `tui/audit.py`, `tui/packages.py` | Read-only device picker and capture, provider consent and workers, per-profile package selection and grouped preview of the validated plan |
 | `src/adb_debloat_wizard/audit_workflow.py` | Shared source capture, frozen request preparation, DLP preflight, approved analysis, report export, optional live history and planning |
 | `src/adb_debloat_wizard/progress.py`, `commands/progress.py`, `commands/devices.py` | Metadata-only progress events and cancellation checkpoints, CLI rendering and device picker |
 | `src/adb_debloat_wizard/storage/browse.py` | Read-only connection and key checks shared by the CLI and dashboard |

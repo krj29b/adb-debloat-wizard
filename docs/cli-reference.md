@@ -39,17 +39,41 @@ Open the read-only dashboard in an interactive terminal. It shows the resolved S
 
 The dashboard works offline without ADB or an AI provider. Opening it does not enable history, initialize a database, migrate records or create an installation key. To record a future live audit, use `audit --history`. If you selected a custom database, pass the same `--db` path to both commands.
 
-### Analyze an existing dump
+### Preview a live audit or an existing dump
+
+```bash
+uv run wizard.py tui --live
+uv run wizard.py tui --live --history --db ./history.sqlite3
+```
+
+`--live` opens a device picker. Choose an authorized serial with **↑** or **↓**, then press **Enter** to capture its state. Use **R** to refresh the list. Even a single device needs explicit selection. The wizard rechecks the serial before reading the device and creates a directory under `audits/` for the dump. A cancelled capture can leave partial files there.
+
+Textual runs in dry-run mode. It can send approved data to the agent and save local files. It never writes to the device. Live audits save a SQLite snapshot only with explicit `--history`, even when `history.enabled` is set. A history failure leaves the exported reports and package preview available.
 
 ```bash
 uv run wizard.py tui --skip-dump ./android_audit --exclude-category device_admins --redact private_dns_specifier
 ```
 
-`--skip-dump DIR` opens a review screen before the dashboard. It accepts the same provider, model, prompt, retry, exclusion, redaction and DLP options as `audit`. Preparing the preview can run the configured local sanitizer or check the loopback proxy. The wizard waits for approval before sending the audit to the selected agent.
+`--skip-dump DIR` opens the imported dump without contacting ADB. Choose either `--live` or `--skip-dump`. Both accept the same provider, model, prompt, retry, exclusion, redaction and DLP options as `audit`. Preparing the preview can run the configured local sanitizer or check the loopback proxy. The wizard waits for approval before sending the audit to the selected agent.
 
 Review the source path, destination, categories, file and byte counts, filters, prompt template hash and attempt limit. **Cancel** has focus by default. Press **Tab** to focus **Send for analysis**, then **Enter** to approve. The wizard uses the reviewed data and template for retries, even if the files change. During analysis, **Esc** requests cancellation and **Q** requests cancellation followed by exit. An in-flight call can finish or time out. Cancellation cannot recall data already sent.
 
-Successful analysis creates `audit_result.json` and `audit_result.md` together in a fresh `audits/audit_*/` directory under the working directory. Imported reports are left in place. This workflow does not contact ADB, apply changes or save a history snapshot. Press **Esc** to return to the dashboard.
+Successful analysis creates `audit_result.json` and `audit_result.md` in the live capture directory or a fresh `audits/audit_*/` directory for an import. Imports leave existing files intact and never save a history snapshot, even with `--history`.
+
+### Review packages
+
+After validation, choose **Review packages**. The table shows each recommendation in its Android profile. All eligible choices start unchecked. A dash marks an item that cannot be selected. The details explain why the planner skipped it.
+
+| Key | Action |
+| --- | --- |
+| **P**, **R**, **E** | Cycle through profiles, risks and eligibility states. Cycle back to **All** to clear a filter. |
+| **S**, **V** | Cycle the sort column or reverse the order. |
+| **Enter** | Open the complete package name, action, risk, explanation and any skip reason. |
+| **Space** | Toggle the highlighted eligible choice. The same package in two profiles has independent choices. |
+| **C** | Review all choices grouped by action and profile, including hidden rows. Press **Space** to remove a choice. |
+| **Esc** | Return to the previous view. Leaving the package table clears its choices. Back out to the device picker to start a new capture with fresh consent. |
+
+Saved history remains a separate read-only view. A past snapshot cannot be used as an action plan.
 
 ---
 

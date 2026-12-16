@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -13,6 +14,7 @@ from adb_debloat_wizard.adb import (
     wait_for_adb_device,
 )
 from adb_debloat_wizard.agent import FrozenAuditBundle, run_agent_with_retry
+from adb_debloat_wizard.audit_workflow import HistoryPolicy
 from adb_debloat_wizard.commands import (
     actions as _actions,
     audit as _audit,
@@ -175,6 +177,22 @@ def _build_audit_deps() -> _audit.AuditDeps:
     )
 
 
+def _launch_dashboard(args: argparse.Namespace) -> None:
+    from adb_debloat_wizard.tui import run_dashboard
+
+    if not args.live and args.skip_dump is None:
+        run_dashboard(args.config, args.db)
+        return
+    cfg = _audit.load_audit_config(args.config)
+    options = _audit.audit_options(cfg, args)
+    if args.live:
+        # The TUI is always a dry run. Only explicit opt-in can save a live snapshot.
+        policy = HistoryPolicy(args.history is True, cfg.history.include_reasons, args.db)
+        run_dashboard(args.config, args.db, live=(options, policy))
+    else:
+        run_dashboard(args.config, args.db, audit=(args.skip_dump, options))
+
+
 def main() -> None:
     set_language(detect_initial_language(sys.argv[1:]), warn_missing=False)
     args = parse_args()
@@ -182,15 +200,7 @@ def main() -> None:
         set_language(args.lang)
 
     if args.command == "tui":
-        from adb_debloat_wizard.tui import run_dashboard
-
-        if args.skip_dump is None:
-            run_dashboard(args.config, args.db)
-        else:
-            cfg = _audit.load_audit_config(args.config)
-            run_dashboard(
-                args.config, args.db, audit=(args.skip_dump, _audit.audit_options(cfg, args))
-            )
+        _launch_dashboard(args)
         return
     if args.command == "rollback":
         run_rollback(args.file, dry_run=args.dry_run)
