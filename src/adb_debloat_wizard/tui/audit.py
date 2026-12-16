@@ -21,6 +21,7 @@ from adb_debloat_wizard.audit_workflow import (
 from adb_debloat_wizard.dlp import DlpError
 from adb_debloat_wizard.history import compute_prompt_template_hash
 from adb_debloat_wizard.i18n import t
+from adb_debloat_wizard.models import DumpMetadata
 from adb_debloat_wizard.presentation import provider_preview
 from adb_debloat_wizard.progress import AuditCancelled, AuditControl, Progress
 from adb_debloat_wizard.tui.packages import PackageReview, source_label
@@ -77,6 +78,7 @@ class AuditScreen(Screen[None]):
         self.packages_button.display = False
         self.prepared: PreparedAudit | None = None
         self.result: AuditResult | None = None
+        self.write_meta: DumpMetadata | None = None
         self.operation = uuid4()
         self.control = AuditControl()
         self.busy = True
@@ -135,6 +137,8 @@ class AuditScreen(Screen[None]):
                     history=self.history,
                 )
                 if self.is_active_request(token, source):
+                    if approved.options.allow_writes:
+                        self.write_meta = approved.capture.dump_meta
                     self.show_result(result)
         except Exception as exc:
             # Textual would otherwise render worker tracebacks with sensitive locals.
@@ -195,11 +199,18 @@ class AuditScreen(Screen[None]):
             self.prepared = None
             self.dismiss()
 
+    def review_closed(self, attempted: bool | None) -> None:
+        if attempted:
+            self.write_meta = None
+            self.query_one("#progress", Static).update(t("changes.review_again"))
+
     def on_button_pressed(self, event: Button.Pressed) -> None:  # unref: ignore[unused-method]
         if event.button is self.cancel_button:
             self.back()
         elif event.button is self.packages_button and self.result is not None:
-            self.app.push_screen(PackageReview(self.source, self.result))
+            self.app.push_screen(
+                PackageReview(self.source, self.result, self.write_meta), self.review_closed
+            )
         elif event.button is self.send_button and self.prepared is not None and not self.busy:
             request, self.prepared = self.prepared, None
             if self.source != request.source or self.options != request.options:

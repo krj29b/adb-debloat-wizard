@@ -12,8 +12,10 @@ from textual.screen import Screen
 from textual.widgets import DataTable, Static
 
 from adb_debloat_wizard.audit_workflow import AuditResult, Source
+from adb_debloat_wizard.device_changes import Changes
 from adb_debloat_wizard.i18n import t
-from adb_debloat_wizard.models import PackageFinding, SafePackageFinding
+from adb_debloat_wizard.models import DumpMetadata, PackageFinding, SafePackageFinding
+from adb_debloat_wizard.tui.actions import Confirmation
 from adb_debloat_wizard.tui.browser import Detail
 
 type Action = Literal["disable", "restrict", "manual"]
@@ -105,10 +107,17 @@ def _cell(value: str, width: int) -> Text:
     return text
 
 
-class PackageReview(Screen[None]):
-    def __init__(self, source: Source, result: AuditResult) -> None:
+class PackageReview(Screen[bool]):
+    def __init__(
+        self, source: Source, result: AuditResult, meta: DumpMetadata | None = None
+    ) -> None:
         super().__init__()
         self.source = source
+        self.meta = meta
+        self.plan = result.plan
+        self.mode = t("changes.mode") if meta else t("review.dry")
+        if meta and source.serial is None:
+            self.mode += f"  {meta.device_serial}"
         self.rows = findings(result)
         self.visible_rows: list[Finding] = []
         self.choices: set[Choice] = set()
@@ -122,9 +131,7 @@ class PackageReview(Screen[None]):
         self.table = DataTable[Text](cursor_type="row", zebra_stripes=True, id="records")
 
     def compose(self) -> ComposeResult:
-        yield Static(
-            f"{t('review.dry')}  ·  {source_label(self.source)}", id="summary", markup=False
-        )
+        yield Static(f"{self.mode}  ·  {source_label(self.source)}", id="summary", markup=False)
         yield Static(id="filters", markup=False)
         yield Static(id="count", markup=False)
         yield self.table
@@ -217,6 +224,8 @@ class PackageReview(Screen[None]):
         self.query_one("#filters", Static).update(t("review.grouped") if self.grouped else filters)
         keys = [f"Esc {t('tui.back')}", f"↵ {t('tui.open')}"]
         if self.grouped:
+            if self.meta and self.choices:
+                keys.append(f"A {t('changes.review')}")
             keys.append(f"{t('review.space')} {t('review.remove')}")
         else:
             keys.extend(
@@ -277,8 +286,35 @@ class PackageReview(Screen[None]):
             self.reverse = not self.reverse
         self.populate(row.key if row else None)
 
+    def confirm(self) -> None:
+        if not self.grouped or not self.choices or not self.meta:
+            return
+        selected = Changes(
+            serial=self.source.serial or self.meta.device_serial,
+            source=self.source,
+            meta=self.meta,
+            disable=tuple(
+                p
+                for p in self.plan.eligible_disable
+                if (p.profile, p.package, "disable") in self.choices
+            ),
+            restrict=tuple(
+                p
+                for p in self.plan.eligible_restrict
+                if (p.profile, p.package, "restrict") in self.choices
+            ),
+        )
+        if len(selected.disable) + len(selected.restrict) == len(self.choices):
+            self.app.push_screen(Confirmation(selected), self.returned)
+
+    def returned(self, attempted: bool | None) -> None:
+        if attempted:
+            self.dismiss(True)
+
     def on_key(self, event: events.Key) -> None:  # unref: ignore[unused-method]
-        if event.key == "space":
+        if event.key == "a":
+            self.confirm()
+        elif event.key == "space":
             self.toggle()
         elif event.key == "escape" and not self.grouped:
             self.dismiss()
@@ -297,5 +333,5 @@ class PackageReview(Screen[None]):
         event.stop()
         if row := self.current():
             self.app.push_screen(
-                Detail(f"{t('review.dry')}\n{source_label(self.source)}\n\n{row.detail()}")
+                Detail(f"{self.mode}\n{source_label(self.source)}\n\n{row.detail()}")
             )

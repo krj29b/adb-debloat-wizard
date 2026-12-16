@@ -12,6 +12,7 @@ from textual.widgets import DataTable, Footer, Static
 from adb_debloat_wizard.audit_workflow import AuditOptions, HistoryPolicy, Source
 from adb_debloat_wizard.i18n import t
 from adb_debloat_wizard.storage import resolve_db_path
+from adb_debloat_wizard.tui.actions import Confirmation
 from adb_debloat_wizard.tui.audit import AuditScreen
 from adb_debloat_wizard.tui.browser import Browser
 from adb_debloat_wizard.tui.dashboard import RecentAudits, history_preference, recent_audits
@@ -34,12 +35,14 @@ class Dashboard(App[None]):
         *,
         audit: tuple[Path, AuditOptions] | None = None,
         recovery: Path | bool = False,
+        harden: bool = False,
         live: tuple[AuditOptions, HistoryPolicy] | None = None,
     ) -> None:
         super().__init__()
         self.pending_audit = audit
         self.pending_live = live
         self.recovery = recovery
+        self.harden = harden
         self.config_path = config
         self.db_override = db
         self.audits = RecentAudits("")
@@ -78,7 +81,9 @@ class Dashboard(App[None]):
         self.watch(
             table, "cursor_coordinate", lambda: self.show_details(table.cursor_row), init=False
         )
-        if self.recovery:
+        if self.harden:
+            self.push_screen(DevicePicker(None, HistoryPolicy()), self.after_audit)
+        elif self.recovery:
             self.open_recovery(self.recovery)
         elif self.pending_live is not None:
             options, policy = self.pending_live
@@ -103,7 +108,9 @@ class Dashboard(App[None]):
         self.action_reload()
 
     async def action_quit(self) -> None:
-        if isinstance(self.screen, RollbackScreen) and self.screen.running:
+        if isinstance(self.screen, Confirmation) and self.screen.running:
+            self.screen.stop(quit_app=True)
+        elif isinstance(self.screen, RollbackScreen) and self.screen.running:
             self.screen.defer_quit()
         elif isinstance(self.screen, (AuditScreen, DevicePicker)) and self.screen.busy:
             self.screen.stop(quit_app=True)

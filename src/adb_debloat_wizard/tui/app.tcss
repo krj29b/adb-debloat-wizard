@@ -148,7 +148,7 @@ Screen.narrow #preview {
     padding: 0 1;
 }
 
-AuditScreen, RollbackScreen {
+AuditScreen, RollbackScreen, Confirmation, Hardening {
     padding: 1 2;
 }
 
@@ -204,4 +204,17 @@ Screen.compact #filters {
 
 Screen.compact #finding {
     height: 5;
+}
+
+Confirmation, Hardening {
+    padding: 1 2;
+}
+
+#journal {
+    color: #78ebcc;
+}
+
+Hardening SelectionList {
+    height: 1fr;
+    margin-top: 1;
 }

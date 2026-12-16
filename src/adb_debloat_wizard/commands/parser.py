@@ -201,10 +201,15 @@ def parse_args() -> argparse.Namespace:
     source.add_argument(
         "--recovery", nargs="?", const=True, type=Path, metavar="FILE", help=t("restore.help")
     )
+    source.add_argument("--harden", action="store_true", help=t("cli.harden_help"))
+    tui.add_argument("--allow-writes", action="store_true", help=t("changes.help"))
     source.add_argument("--live", action="store_true", help=t("live.help"))
     source.add_argument("--skip-dump", type=Path, help=t("cli.skip_dump_help"))
     _add_analysis_options(tui)
     _add_history_flags(tui)
     tui.add_argument("--db", type=Path, help=t("cli.db_help"))
 
-    return parser.parse_args()
+    args = parser.parse_args()
+    if args.command == "tui" and args.allow_writes and not (args.live or args.skip_dump):
+        tui.error(t("changes.help"))
+    return args

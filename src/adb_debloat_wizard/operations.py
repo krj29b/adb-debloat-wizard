@@ -24,6 +24,7 @@ from adb_debloat_wizard.adb import (
     require_adb_device,
     run_adb,
 )
+from adb_debloat_wizard.i18n import t
 from adb_debloat_wizard.models import (
     AppOpsRollbackEntry,
     DisableUserRollbackEntry,
@@ -200,6 +201,16 @@ def _disable_single_item(
     )
 
 
+def _journal_for_target(
+    journal: RecoveryJournal | None, recovery_dir: Path, serial: str
+) -> RecoveryJournal:
+    if journal is None:
+        return RecoveryJournal(recovery_dir, serial)
+    if journal.device_serial != serial:
+        raise DeviceTargetError(t("changes.blocked"))
+    return journal
+
+
 def apply_disable_packages(
     adb: str,
     serial: str,
@@ -209,7 +220,7 @@ def apply_disable_packages(
 ) -> DisableWorkflowResult:
     """Disable verified enabled packages on target device with durable recovery journaling."""
     verified_serial = require_adb_device(adb, serial)
-    active_journal = journal or RecoveryJournal(recovery_dir, verified_serial)
+    active_journal = _journal_for_target(journal, recovery_dir, verified_serial)
     workflow = DisableWorkflowResult(journal=active_journal)
 
     for item in items:
@@ -524,10 +535,12 @@ def apply_restrict_packages(
     serial: str,
     items: Sequence[PackageFinding],
     recovery_dir: Path,
+    *,
+    journal: RecoveryJournal | None = None,
 ) -> RestrictWorkflowResult:
     """Apply AppOps and restricted standby bucket rules with durable recovery journaling."""
     verified_serial = require_adb_device(adb, serial)
-    journal = RecoveryJournal(recovery_dir, verified_serial)
+    journal = _journal_for_target(journal, recovery_dir, verified_serial)
     workflow = RestrictWorkflowResult(journal=journal)
 
     for item in items:
@@ -695,10 +708,12 @@ def apply_hardening_options(
     serial: str,
     options: Sequence[HardeningOption],
     recovery_dir: Path,
+    *,
+    journal: RecoveryJournal | None = None,
 ) -> HardeningWorkflowResult:
     """Apply selected privacy hardening settings with preflight checks and durable snapshots."""
     verified_serial = require_adb_device(adb, serial)
-    journal = RecoveryJournal(recovery_dir, verified_serial)
+    journal = _journal_for_target(journal, recovery_dir, verified_serial)
     workflow = HardeningWorkflowResult(journal=journal)
 
     for option in options:
