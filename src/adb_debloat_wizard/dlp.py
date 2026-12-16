@@ -2,17 +2,28 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
+import socket
+import ssl
 import subprocess
 import tempfile
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from adb_debloat_wizard.i18n import t
-from adb_debloat_wizard.models import DlpConfig, DlpMode
+from adb_debloat_wizard.llm_api import build_provider_url
+from adb_debloat_wizard.models import (
+    AgentConfig,
+    ApiAgentConfig,
+    DlpConfig,
+    DlpMode,
+    DlpProxyExpectedMode,
+)
 
 DLP_SAFE_ENV_VARS: frozenset[str] = frozenset(
     {
@@ -55,6 +66,20 @@ _PKG_FILE_PROFILE_RE = re.compile(r"^packages_(u\d+)_")
 _SVC_PROFILE_RE = re.compile(r"^(u\d+)\s+", flags=re.MULTILINE)
 _REDACT_MARKER_RE = re.compile(r"\[REDACTED(?::[A-Z0-9_]+)?\]")
 
+SUPPORTED_PROXY_ROUTES: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("api.openai.com", re.compile(r"^/v1/chat/completions$")),
+    ("api.anthropic.com", re.compile(r"^/v1/messages$")),
+    (
+        "generativelanguage.googleapis.com",
+        re.compile(r"^/v1beta/models/[^/:]+:generateContent$"),
+    ),
+)
+_LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
+_HEALTHY_PROXY_STATES: frozenset[str] = frozenset({"RUNNING", "READY", "OK", "HEALTHY"})
+_UNVERIFIED_PROTECTIONS: frozenset[str] = frozenset(
+    {"", "unverified", "disabled", "off", "failed", "degraded"}
+)
+
 
 class DlpError(RuntimeError):
     """Fail-closed DLP sanitization or contract-verification error without raw diagnostic leaks."""
@@ -72,12 +97,24 @@ class DlpPreviewSummary:
     sanitized_prompt_bytes: int
     redaction_count: int
     retained_packages: int
+    proxy_url: str | None = None
+    local_sanitized: bool = True
 
 
 @dataclass(frozen=True, slots=True)
 class SanitizedPromptResult:
     prompt: str
     preview: DlpPreviewSummary
+
+
+@dataclass(frozen=True, slots=True)
+class ProxyTransportConfig:
+    proxy_url: str
+    ca_bundle: Path
+    ssl_context: ssl.SSLContext
+    expected_mode: DlpProxyExpectedMode
+    verified_mode: str
+    target_url: str
 
 
 def _sanitized_search_path(raw_path: str) -> str:
@@ -282,3 +319,183 @@ def sanitize_prompt_with_dlp(
         retained_packages=retained_packages,
     )
     return SanitizedPromptResult(prompt=sanitized_prompt, preview=preview)
+
+
+def _parse_url_and_port(url: str) -> tuple[str, str, int | None, str, bool, bool] | None:
+    try:
+        parts = urlsplit(url)
+        port = parts.port
+    except ValueError:
+        return None
+    has_auth = parts.username is not None or parts.password is not None
+    has_suffix = parts.path not in ("", "/") or bool(parts.query) or bool(parts.fragment)
+    return (
+        parts.scheme,
+        (parts.hostname or "").lower(),
+        port,
+        parts.path or "",
+        has_auth,
+        has_suffix,
+    )
+
+
+def _matches_supported_proxy_route(host: str, path: str) -> bool:
+    for allowed_host, pattern in SUPPORTED_PROXY_ROUTES:
+        if host == allowed_host and pattern.match(path):
+            return True
+    return False
+
+
+def validate_proxy_route(url: str) -> None:
+    """Reject provider URLs that do not match verified HTTPS inspection routes."""
+    parsed = _parse_url_and_port(url)
+    if parsed is None:
+        raise DlpError(
+            "unsupported_route",
+            t("errors.dlp_proxy_unsupported_route", host="-", path="/"),
+        )
+    scheme, host, port, path, has_auth, _has_suffix = parsed
+    valid_transport = scheme == "https" and not has_auth and port in (None, 443)
+    if not valid_transport or not _matches_supported_proxy_route(host, path):
+        raise DlpError(
+            "unsupported_route",
+            t("errors.dlp_proxy_unsupported_route", host=host or "-", path=path or "/"),
+        )
+
+
+def validate_proxy_url(proxy_url: str) -> tuple[str, int]:
+    """Require an explicit loopback proxy URL with an explicit port and no credentials."""
+    parsed = _parse_url_and_port(proxy_url.strip())
+    if parsed is None:
+        raise DlpError("invalid_proxy_url", t("errors.dlp_proxy_invalid_url", url=proxy_url))
+    scheme, host, port, _path, has_auth, has_suffix = parsed
+    if scheme not in ("http", "https") or host not in _LOOPBACK_HOSTS:
+        raise DlpError("invalid_proxy_url", t("errors.dlp_proxy_invalid_url", url=proxy_url))
+    if has_auth or has_suffix or port is None or not (1 <= port <= 65535):
+        raise DlpError("invalid_proxy_url", t("errors.dlp_proxy_invalid_url", url=proxy_url))
+    return host, port
+
+
+def load_proxy_ssl_context(ca_bundle: str | None) -> tuple[Path, ssl.SSLContext]:
+    """Load and verify the trusted proxy CA bundle with strict hostname/cert checking."""
+    cleaned = (ca_bundle or "").strip()
+    if not cleaned:
+        raise DlpError("invalid_ca_bundle", t("errors.dlp_proxy_invalid_ca", path="-"))
+    path = Path(cleaned)
+    if not path.is_absolute() or not path.is_file():
+        raise DlpError("invalid_ca_bundle", t("errors.dlp_proxy_invalid_ca", path=cleaned))
+    try:
+        ctx = ssl.create_default_context(cafile=str(path))
+    except (ssl.SSLError, OSError) as exc:
+        raise DlpError("invalid_ca_bundle", t("errors.dlp_proxy_invalid_ca", path=cleaned)) from exc
+    if ctx.cert_store_stats().get("x509", 0) == 0:
+        raise DlpError("invalid_ca_bundle", t("errors.dlp_proxy_invalid_ca", path=cleaned))
+    ctx.verify_mode = ssl.CERT_REQUIRED
+    ctx.check_hostname = True
+    return path, ctx
+
+
+def _has_stopped_proxy_component(components: object, port: int) -> bool:
+    if not isinstance(components, list):
+        return False
+    for comp in components:
+        if not isinstance(comp, dict):
+            continue
+        name = str(comp.get("name", "")).lower()
+        comp_port = comp.get("port")
+        comp_state = str(comp.get("state", "")).lower()
+        if (name == "mitmdump" or comp_port == port) and comp_state == "stopped":
+            return True
+    return False
+
+
+def _parse_proxy_status_payload(
+    raw_json: str, expected_mode: DlpProxyExpectedMode, port: int
+) -> str:
+    try:
+        data = json.loads(raw_json)
+    except json.JSONDecodeError as exc:
+        raise DlpError("proxy_status_invalid", t("errors.dlp_proxy_connection_failed")) from exc
+    if not isinstance(data, dict):
+        raise DlpError("proxy_status_invalid", t("errors.dlp_proxy_connection_failed"))
+
+    state = str(data.get("state", "")).strip()
+    protection = str(data.get("protection", "")).strip()
+    mode = str(data.get("mode", "")).strip()
+    if (
+        state.upper() not in _HEALTHY_PROXY_STATES
+        or protection.lower() in _UNVERIFIED_PROTECTIONS
+        or _has_stopped_proxy_component(data.get("components"), port)
+    ):
+        raise DlpError(
+            "proxy_unverified",
+            t(
+                "errors.dlp_proxy_unverified",
+                state=state or "unknown",
+                protection=protection or "unverified",
+            ),
+        )
+    if mode != expected_mode:
+        raise DlpError(
+            "proxy_mode_mismatch",
+            t(
+                "errors.dlp_proxy_mode_mismatch",
+                actual=mode or "unknown",
+                expected=expected_mode,
+            ),
+        )
+    return mode
+
+
+def verify_proxy_status(cfg: DlpConfig, *, port: int = 8080) -> str:
+    """Query `agent-dlp status --json` and verify healthy, protected inspection mode."""
+    exe = resolve_dlp_executable(cfg.executable)
+    raw = _run_dlp_subprocess(
+        [exe, "status", "--json"],
+        b"",
+        timeout=min(cfg.timeout_seconds, 15),
+        max_output_bytes=cfg.max_output_bytes,
+        env=build_dlp_env(),
+    )
+    return _parse_proxy_status_payload(raw, cfg.proxy_expected_mode, port)
+
+
+def verify_proxy_reachable(host: str, port: int, timeout: float = 2.0) -> None:
+    """Verify the trusted loopback proxy port accepts connections before sending."""
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return
+    except OSError as exc:
+        raise DlpError(
+            "proxy_stopped",
+            t("errors.dlp_proxy_unreachable", host=host, port=port),
+        ) from exc
+
+
+def prepare_proxy_transport(
+    agent_cfg: AgentConfig,
+    dlp_cfg: DlpConfig,
+    *,
+    check_reachable: bool = True,
+) -> ProxyTransportConfig:
+    """Validate provider route, CA bundle, proxy status, and loopback reachability."""
+    if not isinstance(agent_cfg, ApiAgentConfig):
+        raise DlpError(
+            "unsupported_provider",
+            t("errors.dlp_proxy_unsupported_provider", kind=agent_cfg.kind),
+        )
+    target_url = build_provider_url(agent_cfg)
+    validate_proxy_route(target_url)
+    host, port = validate_proxy_url(dlp_cfg.proxy_url)
+    ca_path, ssl_ctx = load_proxy_ssl_context(dlp_cfg.ca_bundle)
+    verified_mode = verify_proxy_status(dlp_cfg, port=port)
+    if check_reachable:
+        verify_proxy_reachable(host, port)
+    return ProxyTransportConfig(
+        proxy_url=dlp_cfg.proxy_url.strip(),
+        ca_bundle=ca_path,
+        ssl_context=ssl_ctx,
+        expected_mode=dlp_cfg.proxy_expected_mode,
+        verified_mode=verified_mode,
+        target_url=target_url,
+    )

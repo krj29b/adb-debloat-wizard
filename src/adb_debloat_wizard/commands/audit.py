@@ -18,10 +18,18 @@ from adb_debloat_wizard.adb import allocate_audit_dir
 from adb_debloat_wizard.agent import build_prompt, describe_provider, freeze_audit_bundle
 from adb_debloat_wizard.capture import AuditCapture, FrozenAuditBundle, load_audit_capture
 from adb_debloat_wizard.config import ConfigNotFoundError, load_wrapper_config
-from adb_debloat_wizard.dlp import DlpError, DlpPreviewSummary, sanitize_prompt_with_dlp
+from adb_debloat_wizard.dlp import (
+    DlpError,
+    DlpPreviewSummary,
+    ProxyTransportConfig,
+    extract_expected_bundle_contract,
+    prepare_proxy_transport,
+    sanitize_prompt_with_dlp,
+)
 from adb_debloat_wizard.history import AuditSnapshot
 from adb_debloat_wizard.i18n import console, set_language, t
 from adb_debloat_wizard.models import (
+    AgentConfig,
     ApiAgentConfig,
     AuditReport,
     DlpConfig,
@@ -278,28 +286,78 @@ def _resolve_dlp_config(cfg: WrapperConfig, args: argparse.Namespace) -> DlpConf
         updates["policy_file"] = str(args.dlp_policy)
     if getattr(args, "dlp_executable", None) is not None:
         updates["executable"] = args.dlp_executable
+    if getattr(args, "dlp_proxy_url", None) is not None:
+        updates["proxy_url"] = args.dlp_proxy_url
+    if getattr(args, "dlp_ca_bundle", None) is not None:
+        updates["ca_bundle"] = str(args.dlp_ca_bundle)
+    if getattr(args, "dlp_proxy_no_local_sanitize", False):
+        updates["proxy_local_sanitize"] = False
     return cfg.dlp.model_copy(update=updates) if updates else cfg.dlp
 
 
-def _prepare_dlp_initial_prompt(
+def _build_proxy_only_preview(
+    raw_initial: str,
+    bundle_text: str,
+    dlp_cfg: DlpConfig,
+    proxy_cfg: ProxyTransportConfig,
+) -> DlpPreviewSummary:
+    _, packages, _ = extract_expected_bundle_contract(bundle_text)
+    return DlpPreviewSummary(
+        mode=dlp_cfg.mode,
+        executable=dlp_cfg.executable,
+        policy_file=dlp_cfg.policy_file,
+        sanitized_prompt_bytes=len(raw_initial.encode("utf-8")),
+        redaction_count=0,
+        retained_packages=len(packages),
+        proxy_url=proxy_cfg.proxy_url,
+        local_sanitized=False,
+    )
+
+
+def _prepare_dlp_preflight(
     args: argparse.Namespace,
     audit_dir: Path,
     frozen_bundle: FrozenAuditBundle,
+    agent_cfg: AgentConfig | object,
     dlp_cfg: DlpConfig,
-) -> tuple[DlpPreviewSummary | None, str | None]:
-    if dlp_cfg.mode != "sanitize-required":
-        return None, None
+) -> tuple[DlpPreviewSummary | None, str | None, ProxyTransportConfig | None]:
+    if dlp_cfg.mode == "off":
+        return None, None, None
     raw_initial = build_prompt(args.prompt, audit_dir, frozen_bundle=frozen_bundle)
     try:
-        sanitized = sanitize_prompt_with_dlp(
+        proxy_cfg: ProxyTransportConfig | None = None
+        if dlp_cfg.mode == "proxy-required":
+            proxy_cfg = prepare_proxy_transport(agent_cfg, dlp_cfg)  # type: ignore[arg-type]
+        if dlp_cfg.mode == "sanitize-required" or dlp_cfg.proxy_local_sanitize:
+            sanitized = sanitize_prompt_with_dlp(
+                raw_initial,
+                dlp_cfg,
+                bundle_text=frozen_bundle.rendered_bundle,
+            )
+            preview = sanitized.preview
+            if proxy_cfg is not None:
+                preview = DlpPreviewSummary(
+                    mode=preview.mode,
+                    executable=preview.executable,
+                    policy_file=preview.policy_file,
+                    sanitized_prompt_bytes=preview.sanitized_prompt_bytes,
+                    redaction_count=preview.redaction_count,
+                    retained_packages=preview.retained_packages,
+                    proxy_url=proxy_cfg.proxy_url,
+                    local_sanitized=True,
+                )
+            return preview, sanitized.prompt, proxy_cfg
+        assert proxy_cfg is not None
+        return (
+            _build_proxy_only_preview(
+                raw_initial, frozen_bundle.rendered_bundle, dlp_cfg, proxy_cfg
+            ),
             raw_initial,
-            dlp_cfg,
-            bundle_text=frozen_bundle.rendered_bundle,
+            proxy_cfg,
         )
     except DlpError as exc:
         console.print(f"[bold red]{exc}[/bold red]")
         sys.exit(EXIT_ERROR)
-    return sanitized.preview, sanitized.prompt
 
 
 def run_audit_command(args: argparse.Namespace, deps: AuditDeps) -> None:
@@ -319,8 +377,8 @@ def run_audit_command(args: argparse.Namespace, deps: AuditDeps) -> None:
         exclude_categories=exclude_cats,
         redact_fields=redact_fields,
     )
-    dlp_preview, initial_sanitized_prompt = _prepare_dlp_initial_prompt(
-        args, audit_dir, frozen_bundle, dlp_cfg
+    dlp_preview, initial_sanitized_prompt, proxy_cfg = _prepare_dlp_preflight(
+        args, audit_dir, frozen_bundle, agent_cfg, dlp_cfg
     )
     confirm_kwargs: dict[str, object] = {"frozen_bundle": frozen_bundle}
     if dlp_preview is not None:
@@ -346,9 +404,11 @@ def run_audit_command(args: argparse.Namespace, deps: AuditDeps) -> None:
         "frozen_bundle": frozen_bundle,
         "audit_capture": capture,
     }
-    if dlp_cfg.mode == "sanitize-required":
+    if dlp_cfg.mode != "off":
         retry_kwargs["dlp_config"] = dlp_cfg
         retry_kwargs["initial_sanitized_prompt"] = initial_sanitized_prompt
+    if proxy_cfg is not None:
+        retry_kwargs["proxy_config"] = proxy_cfg
     report = deps.run_agent_with_retry(**retry_kwargs)
     _write_audit_artifacts(audit_dir, report)
     if save_history and serial is not None:

@@ -3,11 +3,18 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import socket
+import ssl
 import subprocess
 import sys
+from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
+from threading import Event, Thread
 from typing import cast
 
+import certifi
 import httpx
 import pytest
 import questionary
@@ -607,3 +614,569 @@ def test_live_local_agent_dlp_smoke(tmp_path: Path) -> None:
     assert "[REDACTED:IP_ADDRESS]" in res.prompt
     assert "package:com.example.health" in res.prompt
     assert res.preview.retained_packages == 2
+
+
+def _write_test_ca_bundle(tmp_path: Path) -> Path:
+    certifi_txt = Path(certifi.where()).read_text(encoding="utf-8")
+    begin = "-----BEGIN CERTIFICATE-----"
+    end = "-----END CERTIFICATE-----"
+    start_idx = certifi_txt.index(begin)
+    end_idx = certifi_txt.index(end, start_idx) + len(end)
+    ca_path = tmp_path / "ca-bundle.pem"
+    ca_path.write_text(certifi_txt[start_idx:end_idx] + "\n", encoding="utf-8")
+    return ca_path
+
+
+def _write_fake_proxy_cli(
+    tmp_path: Path,
+    status_payload: dict[str, object],
+    name: str = "fake-proxy-dlp",
+) -> Path:
+    status_file = tmp_path / f"{name}_status.json"
+    status_file.write_text(json.dumps(status_payload), encoding="utf-8")
+    py_script = tmp_path / f"{name}_impl.py"
+    py_script.write_text(
+        "import pathlib, sys\n"
+        "args = sys.argv[1:]\n"
+        "if args == ['status', '--json']:\n"
+        f"    sys.stdout.write(pathlib.Path({str(status_file)!r}).read_text(encoding='utf-8'))\n"
+        "elif 'sanitize' in args:\n"
+        "    text = sys.stdin.read()\n"
+        "    text = text.replace('dev@example.invalid', '[REDACTED:EMAIL_ADDRESS]')\n"
+        "    text = text.replace('10.4.3.2', '[REDACTED:IP_ADDRESS]')\n"
+        "    text = text.replace('retry-leak@example.invalid', '[REDACTED:EMAIL_ADDRESS]')\n"
+        "    sys.stdout.write(text)\n"
+        "else:\n"
+        "    sys.exit(2)\n",
+        encoding="utf-8",
+    )
+    if os.name == "nt":
+        wrapper = tmp_path / f"{name}.cmd"
+        wrapper.write_text(
+            f'@echo off\r\n"{sys.executable}" "{py_script}" %*\r\n', encoding="utf-8"
+        )
+        return wrapper
+    wrapper = tmp_path / name
+    wrapper.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{py_script}" "$@"\n', encoding="utf-8")
+    wrapper.chmod(0o755)
+    return wrapper
+
+
+def _healthy_status_payload(port: int, *, mode: str = "dlp-only") -> dict[str, object]:
+    return {
+        "schema_version": 1,
+        "state": "RUNNING",
+        "mode": mode,
+        "protection": "verified",
+        "components": [{"name": "mitmdump", "port": port, "state": "running"}],
+    }
+
+
+@contextmanager
+def _open_stub_proxy_port() -> Iterator[int]:
+    stop_event = Event()
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as srv:
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(16)
+        srv.settimeout(0.05)
+        port = int(srv.getsockname()[1])
+
+        def _accept_loop() -> None:
+            while not stop_event.is_set():
+                try:
+                    conn, _addr = srv.accept()
+                except TimeoutError:
+                    continue
+                except OSError:
+                    break
+                conn.close()
+
+        worker = Thread(target=_accept_loop, daemon=True)
+        worker.start()
+        try:
+            yield port
+        finally:
+            stop_event.set()
+            srv.close()
+            worker.join(timeout=1.0)
+
+
+def test_proxy_route_url_ca_status_and_stopped_proxy_fail_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    i18n.set_language("en")
+    ca_path = _write_test_ca_bundle(tmp_path)
+
+    # Supported provider routes
+    for url in (
+        "https://api.openai.com/v1/chat/completions",
+        "https://api.anthropic.com/v1/messages",
+        "https://generativelanguage.googleapis.com/v1beta/models/gemini-flash-latest:generateContent",
+    ):
+        dlp.validate_proxy_route(url)
+
+    # Unsupported routes, custom gateways, HTTP, and non-443 ports fail closed
+    for bad_url in (
+        "http://api.openai.com/v1/chat/completions",
+        "https://api.openai.com:8443/v1/chat/completions",
+        "https://openrouter.ai/api/v1/chat/completions",
+        "http://localhost:11434/v1/chat/completions",
+        "https://api.openai.com/v1/embeddings",
+    ):
+        with pytest.raises(dlp.DlpError) as exc_route:
+            dlp.validate_proxy_route(bad_url)
+        assert exc_route.value.reason == "unsupported_route"
+
+    # Invalid proxy URLs fail closed
+    for bad_proxy in (
+        "https://evil.example:8080",
+        "http://127.0.0.1",
+        "http://user:pass@127.0.0.1:8080",
+        "ftp://127.0.0.1:8080",
+        "http://127.0.0.1:8080/path",
+    ):
+        with pytest.raises(dlp.DlpError) as exc_url:
+            dlp.validate_proxy_url(bad_proxy)
+        assert exc_url.value.reason == "invalid_proxy_url"
+
+    # Invalid / missing / relative CA bundles fail closed
+    bad_pem = tmp_path / "bad.pem"
+    bad_pem.write_bytes(b"not-a-valid-pem-certificate")
+    monkeypatch.chdir(tmp_path)
+    for bad_ca in (None, "ca-bundle.pem", str(tmp_path / "missing.pem"), str(bad_pem)):
+        with pytest.raises(dlp.DlpError) as exc_ca:
+            dlp.load_proxy_ssl_context(bad_ca)
+        assert exc_ca.value.reason == "invalid_ca_bundle"
+
+    # CLI agent rejected in proxy-required mode
+    with _open_stub_proxy_port() as port:
+        exe = _write_fake_proxy_cli(tmp_path, _healthy_status_payload(port))
+
+        with pytest.raises(dlp.DlpError) as exc_cli:
+            dlp.prepare_proxy_transport(
+                models.CliAgentConfig(command=["codex", "exec"]),
+                models.DlpConfig(
+                    mode="proxy-required",
+                    executable=str(exe),
+                    proxy_url=f"http://127.0.0.1:{port}",
+                    ca_bundle=str(ca_path),
+                ),
+            )
+        assert exc_cli.value.reason == "unsupported_provider"
+
+        # Unverified status JSON -> fail closed
+        bad_status_exe = _write_fake_proxy_cli(
+            tmp_path,
+            {
+                "state": "DEGRADED",
+                "mode": "dlp-only",
+                "protection": "unverified",
+                "components": [{"name": "mitmdump", "port": port, "state": "stopped"}],
+            },
+            name="bad-status-dlp",
+        )
+        with pytest.raises(dlp.DlpError) as exc_unverified:
+            dlp.prepare_proxy_transport(
+                models.ApiAgentConfig(kind="openai_compat", model="gpt-4.1-mini"),
+                models.DlpConfig(
+                    mode="proxy-required",
+                    executable=str(bad_status_exe),
+                    proxy_url=f"http://127.0.0.1:{port}",
+                    ca_bundle=str(ca_path),
+                ),
+            )
+        assert exc_unverified.value.reason == "proxy_unverified"
+
+        # Mode mismatch (combined when dlp-only expected) -> fail closed
+        combined_exe = _write_fake_proxy_cli(
+            tmp_path, _healthy_status_payload(port, mode="combined"), name="combined-dlp"
+        )
+        with pytest.raises(dlp.DlpError) as exc_mode:
+            dlp.prepare_proxy_transport(
+                models.ApiAgentConfig(kind="openai_compat", model="gpt-4.1-mini"),
+                models.DlpConfig(
+                    mode="proxy-required",
+                    executable=str(combined_exe),
+                    proxy_url=f"http://127.0.0.1:{port}",
+                    ca_bundle=str(ca_path),
+                    proxy_expected_mode="dlp-only",
+                ),
+            )
+        assert exc_mode.value.reason == "proxy_mode_mismatch"
+
+    # Closed ephemeral port -> stopped proxy fails closed
+    with pytest.raises(dlp.DlpError) as exc_stopped:
+        dlp.prepare_proxy_transport(
+            models.ApiAgentConfig(kind="openai_compat", model="gpt-4.1-mini"),
+            models.DlpConfig(
+                mode="proxy-required",
+                executable=str(exe),
+                proxy_url=f"http://127.0.0.1:{port}",
+                ca_bundle=str(ca_path),
+            ),
+        )
+    assert exc_stopped.value.reason == "proxy_stopped"
+
+
+def test_explicit_proxy_binding_ignores_no_proxy_and_blocks_direct_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    i18n.set_language("en")
+    ca_path = _write_test_ca_bundle(tmp_path)
+    monkeypatch.setenv("NO_PROXY", "*")
+    monkeypatch.setenv("no_proxy", "*")
+    monkeypatch.setenv("HTTPS_PROXY", "http://unrelated.invalid:9999")
+    monkeypatch.setenv("TEST_OPENAI_KEY", "sk-proxy-test")
+
+    with _open_stub_proxy_port() as port:
+        exe = _write_fake_proxy_cli(tmp_path, _healthy_status_payload(port))
+        api_cfg = models.ApiAgentConfig(
+            kind="openai_compat", model="gpt-4.1-mini", api_key_env="TEST_OPENAI_KEY"
+        )
+        dlp_cfg = models.DlpConfig(
+            mode="proxy-required",
+            executable=str(exe),
+            proxy_url=f"http://127.0.0.1:{port}",
+            ca_bundle=str(ca_path),
+        )
+        proxy_cfg = dlp.prepare_proxy_transport(api_cfg, dlp_cfg)
+
+    seen_client_kwargs: list[dict[str, object]] = []
+
+    class FakeClient:
+        def __init__(self, **kwargs: object) -> None:
+            seen_client_kwargs.append(kwargs)
+
+        def __enter__(self) -> FakeClient:
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+        def post(self, _url: str, **_kwargs: object) -> httpx.Response:
+            return httpx.Response(
+                200, json={"choices": [{"message": {"content": _valid_report_json()}}]}
+            )
+
+    monkeypatch.setattr(llm_api.httpx, "Client", FakeClient)
+    out = llm_api.call_llm_api(api_cfg, "prompt", proxy_config=proxy_cfg)
+    assert json.loads(out)["safe_to_disable"][0]["package"] == "com.example.health"
+    assert len(seen_client_kwargs) == 1
+    kw = seen_client_kwargs[0]
+    assert kw["proxy"] == f"http://127.0.0.1:{port}"
+    assert kw["trust_env"] is False
+    verify_ctx = cast(ssl.SSLContext, kw["verify"])
+    assert verify_ctx.verify_mode == ssl.CERT_REQUIRED
+    assert verify_ctx.check_hostname is True
+
+    # ProxyError must fail closed with DlpError (no direct fallback)
+    class FailingProxyClient(FakeClient):
+        def post(self, _url: str, **_kwargs: object) -> httpx.Response:
+            raise httpx.ProxyError("proxy down")
+
+    monkeypatch.setattr(llm_api.httpx, "Client", FailingProxyClient)
+    with pytest.raises(dlp.DlpError) as exc_conn:
+        llm_api.call_llm_api(api_cfg, "prompt", proxy_config=proxy_cfg)
+    assert exc_conn.value.reason == "proxy_connection_failed"
+
+
+def _build_reversible_session_client(upstream_seen: dict[str, str]) -> type:
+    class SessionProxyClient:
+        def __init__(self, **_kwargs: object) -> None:
+            self._session_map: dict[str, str] = {}
+
+        def __enter__(self) -> SessionProxyClient:
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+        def post(self, _url: str, **kwargs: object) -> httpx.Response:
+            payload = cast(dict[str, object], kwargs["json"])
+            messages = cast(list[dict[str, str]], payload["messages"])
+            raw_text = messages[0]["content"]
+            placeholder = "<<DLP_EMAIL_1>>"
+            email = (
+                "alice@example.invalid"
+                if "alice@example.invalid" in raw_text
+                else "bob@example.invalid"
+            )
+            assert email in raw_text
+            self._session_map[placeholder] = email
+            masked = raw_text.replace(email, placeholder)
+            upstream_seen[email] = masked
+            assert email not in masked
+            upstream_resp = json.dumps(
+                {
+                    "safe_to_disable": [
+                        {
+                            "package": "com.example.health",
+                            "profile": "u0",
+                            "reason": f"Telemetry for {placeholder}",
+                            "risk": "low",
+                        }
+                    ],
+                    "move_to_shelter": [],
+                    "manual_review": [],
+                }
+            )
+            restored = upstream_resp.replace(placeholder, self._session_map[placeholder])
+            return httpx.Response(200, json={"choices": [{"message": {"content": restored}}]})
+
+    return SessionProxyClient
+
+
+def _build_defense_proxy_client(port: int, seen_prompts: list[str]) -> type:
+    attempts = {"n": 0}
+
+    class DefenseProxyClient:
+        def __init__(self, **kwargs: object) -> None:
+            assert kwargs["proxy"] == f"http://127.0.0.1:{port}"
+            assert kwargs["trust_env"] is False
+
+        def __enter__(self) -> DefenseProxyClient:
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+        def post(self, _url: str, **kwargs: object) -> httpx.Response:
+            payload = cast(dict[str, object], kwargs["json"])
+            messages = cast(list[dict[str, str]], payload["messages"])
+            seen_prompts.append(messages[0]["content"])
+            attempts["n"] += 1
+            if attempts["n"] == 1:
+                bad = json.dumps(
+                    {
+                        "safe_to_disable": [
+                            {
+                                "package": "com.hallucinated.pkg",
+                                "profile": "u0",
+                                "reason": "leaks retry-leak@example.invalid",
+                                "risk": "low",
+                            }
+                        ],
+                        "move_to_shelter": [],
+                        "manual_review": [],
+                    }
+                )
+                return httpx.Response(200, json={"choices": [{"message": {"content": bad}}]})
+            return httpx.Response(
+                200, json={"choices": [{"message": {"content": _valid_report_json()}}]}
+            )
+
+    return DefenseProxyClient
+
+
+def test_reversible_proxy_placeholders_session_isolation_and_defense_in_depth_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    i18n.set_language("en")
+    ca_path = _write_test_ca_bundle(tmp_path)
+
+    with _open_stub_proxy_port() as port:
+        exe = _write_fake_proxy_cli(tmp_path, _healthy_status_payload(port))
+        api_cfg = models.ApiAgentConfig(
+            kind="openai_compat", model="gpt-4.1-mini", api_key_env=None
+        )
+
+        # 1. Compare reversible proxy placeholders (proxy_local_sanitize=False) across concurrent sessions
+        upstream_seen: dict[str, str] = {}
+        audit_a = _make_dump(tmp_path / "sess_a")
+        (audit_a / "privacy_settings.txt").write_text(
+            "global.owner_email=alice@example.invalid\n", encoding="utf-8"
+        )
+        audit_b = _make_dump(tmp_path / "sess_b")
+        (audit_b / "privacy_settings.txt").write_text(
+            "global.owner_email=bob@example.invalid\n", encoding="utf-8"
+        )
+
+        proxy_only_cfg = models.DlpConfig(
+            mode="proxy-required",
+            executable=str(exe),
+            proxy_url=f"http://127.0.0.1:{port}",
+            ca_bundle=str(ca_path),
+            proxy_local_sanitize=False,
+        )
+        proxy_cfg = dlp.prepare_proxy_transport(api_cfg, proxy_only_cfg)
+
+        def _run_session(audit_dir: Path) -> str:
+            prompt = agent.build_prompt(
+                None,
+                audit_dir,
+                frozen_bundle=capture.load_audit_capture(audit_dir).freeze_bundle(),
+            )
+            return llm_api.call_llm_api(api_cfg, prompt, proxy_config=proxy_cfg)
+
+        monkeypatch.setattr(
+            llm_api.httpx, "Client", _build_reversible_session_client(upstream_seen)
+        )
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            fut_a = pool.submit(_run_session, audit_a)
+            fut_b = pool.submit(_run_session, audit_b)
+            res_a = json.loads(fut_a.result())
+            res_b = json.loads(fut_b.result())
+
+        assert "alice@example.invalid" not in upstream_seen["alice@example.invalid"]
+        assert "bob@example.invalid" not in upstream_seen["bob@example.invalid"]
+        assert "<<DLP_EMAIL_1>>" in upstream_seen["alice@example.invalid"]
+        assert "<<DLP_EMAIL_1>>" in upstream_seen["bob@example.invalid"]
+        assert res_a["safe_to_disable"][0]["reason"] == "Telemetry for alice@example.invalid"
+        assert res_b["safe_to_disable"][0]["reason"] == "Telemetry for bob@example.invalid"
+
+        # 2. Defense-in-depth default (proxy_local_sanitize=True) enforces local sanitization + retry filtering
+        defense_cfg = models.DlpConfig(
+            mode="proxy-required",
+            executable=str(exe),
+            proxy_url=f"http://127.0.0.1:{port}",
+            ca_bundle=str(ca_path),
+            proxy_local_sanitize=True,
+        )
+        seen_prompts: list[str] = []
+        monkeypatch.setattr(
+            llm_api.httpx, "Client", _build_defense_proxy_client(port, seen_prompts)
+        )
+        report = agent.run_agent_with_retry(
+            "openai",
+            api_cfg,
+            base_prompt=None,
+            audit_dir=_make_dump(tmp_path / "def"),
+            retries=1,
+            dlp_config=defense_cfg,
+        )
+        assert [i.package for i in report.safe_to_disable] == ["com.example.health"]
+        assert len(seen_prompts) == 2
+        assert "dev@example.invalid" not in seen_prompts[0]
+        assert "retry-leak@example.invalid" not in seen_prompts[1]
+        assert "[REDACTED:EMAIL_ADDRESS]" in seen_prompts[1]
+
+
+def test_cli_audit_proxy_required_preview_abort_and_doctor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    i18n.set_language("en")
+    ca_path = _write_test_ca_bundle(tmp_path)
+    audit_dir = _make_dump(tmp_path)
+    monkeypatch.setattr(
+        questionary, "confirm", lambda *_a, **_k: type("_A", (), {"ask": lambda _s: True})()
+    )
+    monkeypatch.setattr(
+        questionary, "checkbox", lambda *_a, **_k: type("_A", (), {"ask": lambda _s: []})()
+    )
+
+    with _open_stub_proxy_port() as port:
+        exe = _write_fake_proxy_cli(tmp_path, _healthy_status_payload(port))
+        cfg_path = tmp_path / "proxy_cfg.yml"
+        cfg_path.write_text(
+            "language: en\n"
+            "active_agent: openai\n"
+            "dlp:\n"
+            "  mode: proxy-required\n"
+            f"  executable: {json.dumps(str(exe))}\n"
+            f"  proxy_url: http://127.0.0.1:{port}\n"
+            f"  ca_bundle: {json.dumps(str(ca_path))}\n"
+            "agents:\n"
+            "  openai:\n"
+            "    kind: openai_compat\n"
+            "    model: gpt-4.1-mini\n"
+            "    api_key_env: null\n"
+            "  codex:\n"
+            "    command: ['codex', 'exec']\n",
+            encoding="utf-8",
+        )
+
+        # doctor succeeds when proxy is healthy
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "adb-debloat-wizard",
+                "doctor",
+                "--config",
+                str(cfg_path),
+                "--db",
+                str(tmp_path / "missing.sqlite3"),
+                "--recovery-dir",
+                str(tmp_path / "missing_rec"),
+            ],
+        )
+        cli.main()
+        doc_out = capsys.readouterr().out
+        assert "Proxy ready" in doc_out
+
+        # audit --dlp-mode proxy-required --dlp-proxy-no-local-sanitize shows proxy preview
+        class ProxyAuditClient:
+            def __init__(self, **_kwargs: object) -> None:
+                pass
+
+            def __enter__(self) -> ProxyAuditClient:
+                return self
+
+            def __exit__(self, *_args: object) -> None:
+                return None
+
+            def post(self, _url: str, **_kwargs: object) -> httpx.Response:
+                return httpx.Response(
+                    200, json={"choices": [{"message": {"content": _valid_report_json()}}]}
+                )
+
+        monkeypatch.setattr(llm_api.httpx, "Client", ProxyAuditClient)
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "adb-debloat-wizard",
+                "audit",
+                "--config",
+                str(cfg_path),
+                "--skip-dump",
+                str(audit_dir),
+                "--dry-run",
+                "--dlp-proxy-no-local-sanitize",
+            ],
+        )
+        cli.main()
+        audit_out = capsys.readouterr().out
+        assert "DLP HTTPS Proxy Preview" in audit_out
+        assert f"http://127.0.0.1:{port}" in audit_out
+        assert "Local Sanitize: off" in audit_out
+
+        # CLI agent in proxy-required mode aborts before consent with zero upstream calls
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "adb-debloat-wizard",
+                "audit",
+                "--config",
+                str(cfg_path),
+                "--agent",
+                "codex",
+                "--skip-dump",
+                str(audit_dir),
+                "--dry-run",
+            ],
+        )
+        with pytest.raises(SystemExit) as exc_cli_abort:
+            cli.main()
+        assert exc_cli_abort.value.code == 1
+        capsys.readouterr()
+
+    # Stopped proxy causes doctor to exit 1
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "adb-debloat-wizard",
+            "doctor",
+            "--config",
+            str(cfg_path),
+            "--db",
+            str(tmp_path / "missing.sqlite3"),
+            "--recovery-dir",
+            str(tmp_path / "missing_rec"),
+        ],
+    )
+    with pytest.raises(SystemExit) as exc_stopped_doc:
+        cli.main()
+    assert exc_stopped_doc.value.code == 1

@@ -101,18 +101,33 @@ def print_provider_preview(
         )
     )
     if dlp_preview is not None:
-        console.print(
-            Panel.fit(
-                t(
-                    "step34.dlp_preview_panel",
-                    mode=dlp_preview.mode,
-                    policy=dlp_preview.policy_file or "default",
-                    bytes=dlp_preview.sanitized_prompt_bytes,
-                    redactions=dlp_preview.redaction_count,
-                    packages=dlp_preview.retained_packages,
+        if dlp_preview.mode == "proxy-required":
+            console.print(
+                Panel.fit(
+                    t(
+                        "step34.dlp_proxy_preview_panel",
+                        mode=dlp_preview.mode,
+                        proxy_url=dlp_preview.proxy_url or "-",
+                        local_sanitize="on" if dlp_preview.local_sanitized else "off",
+                        bytes=dlp_preview.sanitized_prompt_bytes,
+                        redactions=dlp_preview.redaction_count,
+                        packages=dlp_preview.retained_packages,
+                    )
                 )
             )
-        )
+        else:
+            console.print(
+                Panel.fit(
+                    t(
+                        "step34.dlp_preview_panel",
+                        mode=dlp_preview.mode,
+                        policy=dlp_preview.policy_file or "default",
+                        bytes=dlp_preview.sanitized_prompt_bytes,
+                        redactions=dlp_preview.redaction_count,
+                        packages=dlp_preview.retained_packages,
+                    )
+                )
+            )
 
 
 def print_planned_disable(items: Sequence[SafePackageFinding]) -> None:

@@ -97,28 +97,38 @@ agents:
 
 ---
 
-## Optional Local DLP Sanitization (`dlp`, Agent DLP `0.8.0` / rev `178cb7f`)
+## Optional Local DLP Sanitization & HTTPS Proxy (`dlp`, Agent DLP `0.8.0` / rev `178cb7f`)
 
-`adb-debloat-wizard` can optionally filter the full outgoing audit prompt (including custom `prompt.md`, JSON Schema, audit bundle, and retry error feedback) through a separately installed `agent-dlp` binary (`agent-dlp sanitize --stdin`) before sending it to any CLI or HTTP API provider:
+`adb-debloat-wizard` can optionally filter outgoing audit prompts (including custom `prompt.md`, JSON Schema, audit bundle, and retry error feedback) through a separately installed `agent-dlp` binary—either locally via `agent-dlp sanitize --stdin` or over an explicit verified HTTPS proxy (`proxy-required`):
 
 ```yaml
 dlp:
-  mode: off                # "off" (default) or "sanitize-required"
-  executable: agent-dlp    # bare command name in PATH or trusted absolute path
-  policy_file: null        # optional path to a local policy TOML file
-  timeout_seconds: 30      # 5–300 seconds
+  mode: off                        # "off" (default), "sanitize-required", or "proxy-required"
+  executable: agent-dlp            # bare command name in PATH or trusted absolute path
+  policy_file: null                # optional path to a local policy TOML file
+  timeout_seconds: 30              # 5–300 seconds
   max_output_bytes: 5000000
+  proxy_url: http://127.0.0.1:8080 # explicit loopback HTTPS proxy URL (proxy-required)
+  ca_bundle: null                  # path to the Agent DLP CA certificate bundle (PEM)
+  proxy_expected_mode: dlp-only    # expected agent-dlp status mode: "dlp-only" or "combined"
+  proxy_local_sanitize: true       # defense-in-depth local sanitization before proxy forwarding
 ```
 
 | Field | Default | Description |
 | :--- | :--- | :--- |
-| `mode` | `"off"` | `"off"` skips local DLP; `"sanitize-required"` requires `agent-dlp sanitize --stdin` to succeed on every attempt (fail-closed: missing binary, relative path, missing policy, timeout, refusal, invalid UTF-8, or broken prompt/package contract aborts with zero provider calls). |
+| `mode` | `"off"` | `"off"` skips DLP; `"sanitize-required"` requires `agent-dlp sanitize --stdin` on every attempt; `"proxy-required"` binds HTTP API traffic to the verified `agent-dlp` HTTPS proxy (`trust_env=False`, zero direct fallback). Missing binary, relative paths, missing policy/CA, timeout, refusal, unsupported routes/providers, or stopped proxies fail closed before sending any provider call. |
 | `executable` | `"agent-dlp"` | Bare executable name resolved from absolute `PATH` entries (relative/`.` `PATH` entries are ignored) or an explicit absolute path. Overrideable via `--dlp-executable`. |
 | `policy_file` | `null` | Optional local policy TOML passed via `--dlp-policy-file`. Overrideable via `--dlp-policy`. |
 | `timeout_seconds` | `30` | Subprocess timeout in seconds (`5`–`300`). |
 | `max_output_bytes` | `5000000` | Maximum accepted UTF-8 stdout bytes (`65536`–`50000000`). |
+| `proxy_url` | `"http://127.0.0.1:8080"` | Loopback HTTP proxy URL (`http://127.0.0.1:<port>`, `http://localhost:<port>`, or `http://[::1]:<port>`). Overrideable via `--dlp-proxy-url`. |
+| `ca_bundle` | `null` | Readable PEM certificate file trusted for TLS verification through the proxy (required when `mode: proxy-required`). Overrideable via `--dlp-ca-bundle`. |
+| `proxy_expected_mode` | `"dlp-only"` | Expected `mode` field reported by `agent-dlp status --json` (`"dlp-only"` or `"combined"`). Mismatches, `"unverified"` protection, or stopped proxy components abort fail-closed. |
+| `proxy_local_sanitize` | `true` | Runs local `agent-dlp sanitize --stdin` before sending through the proxy for defense-in-depth across initial prompts and retries. Disable only with `proxy_local_sanitize: false` or `--dlp-proxy-no-local-sanitize`. |
 
-> **Reduced-disclosure notice**: Standalone `agent-dlp sanitize --stdin` inserts irreversible category markers (such as `[REDACTED:EMAIL_ADDRESS]` or `[REDACTED:IP_ADDRESS]`) while preserving Android package identifiers and schema structure so `AuditReport` validation and planning still work. Because an application inventory can still identify a user, combine local DLP with `--exclude-category` / `--redact` or use an on-device model (`ollama` / `custom_local`) when strict privacy is required. Note also that external CLI agents may still initiate independent context or network requests outside the supplied prompt.
+> **Verified proxy routes & provider restrictions**: `proxy-required` only supports HTTP API providers configured on the verified Agent DLP HTTPS routes: `https://api.openai.com/v1/chat/completions`, `https://api.anthropic.com/v1/messages`, and `https://generativelanguage.googleapis.com/v1beta/models`. CLI subprocess agents (`gemini_cli`, `codex_cli`, `claude_cli`, `opencode_cli`, etc.), local Ollama endpoints, and custom base URLs/gateways are rejected in `proxy-required` mode.
+
+> **Credential-sensitive TLS termination & reduced disclosure**: Because `proxy-required` routes TLS-terminated HTTPS requests through a local MITM proxy, **that proxy inspects HTTP authorization headers (`Authorization`, `x-api-key`, `x-goog-api-key`) as well as prompt and response payloads**. Run only a trusted local `agent-dlp` instance with a dedicated local CA bundle and appropriate filesystem permissions. In both `sanitize-required` and `proxy-required` modes, Android package identifiers and schema structure remain preserved so `AuditReport` validation and planning work—combine DLP with `--exclude-category` / `--redact` or an on-device model (`ollama` / `custom_local`) when strict privacy is required. Note also that external CLI agents in `sanitize-required` mode may still initiate independent context or network requests outside the supplied prompt.
 
 ---
 

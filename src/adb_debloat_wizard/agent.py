@@ -25,7 +25,12 @@ from adb_debloat_wizard.capture import (
     load_audit_capture,
     redact_bundle_content,
 )
-from adb_debloat_wizard.dlp import DlpError, sanitize_prompt_with_dlp
+from adb_debloat_wizard.dlp import (
+    DlpError,
+    ProxyTransportConfig,
+    prepare_proxy_transport,
+    sanitize_prompt_with_dlp,
+)
 from adb_debloat_wizard.i18n import console, get_translator, t
 from adb_debloat_wizard.llm_api import (
     DEFAULT_BASE_URLS,
@@ -349,14 +354,32 @@ def run_agent_once(
     audit_dir: Path,
     *,
     audit_capture: AuditCapture | None = None,
+    proxy_config: ProxyTransportConfig | None = None,
 ) -> AuditReport:
     if isinstance(agent, ApiAgentConfig):
-        raw_output = call_llm_api(agent, prompt)
+        raw_output = (
+            call_llm_api(agent, prompt, proxy_config=proxy_config)
+            if proxy_config is not None
+            else call_llm_api(agent, prompt)
+        )
         payload = extract_json_payload(raw_output)
         return AuditReport.model_validate_json(
             payload, context={"audit_dir": audit_dir, "audit_capture": audit_capture}
         )
+    if proxy_config is not None:
+        raise DlpError(
+            "unsupported_provider",
+            t("errors.dlp_proxy_unsupported_provider", kind=agent.kind),
+        )
     return _run_cli_agent_once(agent, prompt, audit_dir, audit_capture=audit_capture)
+
+
+def _should_local_sanitize(dlp_config: DlpConfig | None) -> bool:
+    if dlp_config is None:
+        return False
+    if dlp_config.mode == "sanitize-required":
+        return True
+    return dlp_config.mode == "proxy-required" and dlp_config.proxy_local_sanitize
 
 
 def _prepare_attempt_prompt(
@@ -379,7 +402,8 @@ def _prepare_attempt_prompt(
         frozen_bundle=bundle,
         prompt_template_text=prompt_template_text,
     )
-    if dlp_config is not None and dlp_config.mode == "sanitize-required":
+    if _should_local_sanitize(dlp_config):
+        assert dlp_config is not None
         return sanitize_prompt_with_dlp(
             prompt, dlp_config, bundle_text=bundle.rendered_bundle
         ).prompt
@@ -399,6 +423,7 @@ def run_agent_with_retry(
     audit_capture: AuditCapture | None = None,
     dlp_config: DlpConfig | None = None,
     initial_sanitized_prompt: str | None = None,
+    proxy_config: ProxyTransportConfig | None = None,
 ) -> AuditReport:
     console.print(Panel.fit(t("step34.panel", agent=agent_name)))
     if frozen_bundle is not None:
@@ -416,11 +441,18 @@ def run_agent_with_retry(
         )
     prompt_template_text = resolve_prompt_path(base_prompt).read_text(encoding="utf-8").strip()
 
+    resolved_proxy = proxy_config
     last_validation_error: str | None = None
     for attempt in range(1, retries + 2):
         console.print(t("step34.running", agent=agent_name, attempt=attempt, total=retries + 1))
 
         try:
+            if (
+                resolved_proxy is None
+                and dlp_config is not None
+                and dlp_config.mode == "proxy-required"
+            ):
+                resolved_proxy = prepare_proxy_transport(agent_cfg, dlp_config)
             prompt = _prepare_attempt_prompt(
                 attempt=attempt,
                 base_prompt=base_prompt,
@@ -431,7 +463,13 @@ def run_agent_with_retry(
                 dlp_config=dlp_config,
                 initial_sanitized_prompt=initial_sanitized_prompt,
             )
-            report = run_agent_once(agent_cfg, prompt, audit_dir, audit_capture=audit_capture)
+            report = run_agent_once(
+                agent_cfg,
+                prompt,
+                audit_dir,
+                audit_capture=audit_capture,
+                proxy_config=resolved_proxy,
+            )
             console.print(t("step34.validated"))
             return report
         except (ProviderConfigError, DlpError) as exc:

@@ -35,13 +35,24 @@ def _add_audit_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) 
     )
     p_audit.add_argument(
         "--dlp-mode",
-        choices=["off", "sanitize-required"],
+        choices=["off", "sanitize-required", "proxy-required"],
         default=None,
         help=t("cli.dlp_mode_help"),
     )
     p_audit.add_argument("--dlp-policy", type=Path, default=None, help=t("cli.dlp_policy_help"))
     p_audit.add_argument(
         "--dlp-executable", type=str, default=None, help=t("cli.dlp_executable_help")
+    )
+    p_audit.add_argument(
+        "--dlp-proxy-url", type=str, default=None, help=t("cli.dlp_proxy_url_help")
+    )
+    p_audit.add_argument(
+        "--dlp-ca-bundle", type=Path, default=None, help=t("cli.dlp_ca_bundle_help")
+    )
+    p_audit.add_argument(
+        "--dlp-proxy-no-local-sanitize",
+        action="store_true",
+        help=t("cli.dlp_proxy_no_local_sanitize_help"),
     )
     p_audit.add_argument("--retries", type=int, default=1, help=t("cli.retries_help"))
     p_audit.add_argument("--dry-run", action="store_true", help=t("cli.dry_run_audit_help"))
