@@ -23,10 +23,10 @@
 | `src/adb_debloat_wizard/diff.py` | Pure coverage-aware snapshot diffing |
 | `src/adb_debloat_wizard/storage/` | Per-user SQLite history, schema migrations, and HMAC device identity |
 | `src/adb_debloat_wizard/agent.py`, `src/adb_debloat_wizard/llm_api.py` | Isolated CLI/API LLM orchestration and retry loop |
-| `src/adb_debloat_wizard/dlp.py` | Opt-in local `agent-dlp sanitize --stdin` prompt sanitizer and contract verification |
+| `src/adb_debloat_wizard/dlp.py` | Opt-in Agent DLP local prompt sanitizer (`sanitize-required`) and verified HTTPS proxy transport guards (`proxy-required`) |
 | `src/adb_debloat_wizard/models.py` | Pydantic v2 schemas and dump verification |
 | `src/adb_debloat_wizard/i18n.py`, `src/adb_debloat_wizard/locales/`, `src/adb_debloat_wizard/prompt.md` | Packaged YAML translations and bundled audit prompt |
-| `config.yml`, `andro-dump.sh` | Agent/language config and standalone shell dumper |
+| `src/adb_debloat_wizard/config.yml`, `andro-dump.sh` | Packaged default agent/language/DLP config and standalone shell dumper |
 | `tests/` | Offline pytest suite (unit, recovery, CLI, tooling) |
 | `scripts/repo_map.py`, `scripts/select_tests.py`, `scripts/tests-impact.toml` | Symbol locations and change-aware test planning |
 | `scripts/quality_gate.py` | Full local/CI static, hygiene, and pytest gate |

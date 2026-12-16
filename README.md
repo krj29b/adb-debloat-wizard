@@ -10,7 +10,7 @@ Interactive Android ADB privacy and bloatware audit wizard with multi-profile (M
 
 - **Verified AI findings only**: Every `(profile, package)` recommendation from the AI is validated against your device's actual package dump (`safe_to_disable` entries are schema-locked to `risk: "low"`), and critical or already-inactive packages are filtered out deterministically.
 - **Nothing runs automatically**: Every package selector and write confirmation defaults to unchecked / `False`.
-- **Transparent before sending**: Previews the target AI destination, categories, and byte size before anything leaves your machine—supporting `--exclude-category`, `--redact`, or 100% local Ollama / custom CLI agents.
+- **Transparent before sending**: Previews the target AI destination, categories, and byte size before anything leaves your machine—supporting `--exclude-category`, `--redact`, optional Agent DLP filtering/HTTPS proxy (`--dlp-mode sanitize-required` / `proxy-required`), or 100% local Ollama / custom CLI agents.
 - **Automatic rollback journal**: Every package disable, uninstall fallback, AppOps/standby restriction, or setting change is journaled before execution and bound strictly to your device's serial number.
 - **Localized UI & reports**: Built-in translations for English (`en`), Polish (`pl`), German (`de`), French (`fr`), Italian (`it`), and Spanish (`es`).
 
@@ -108,9 +108,9 @@ uv run wizard.py db backup /path/to/history-backup.sqlite3
 uv run wizard.py db prune --device DEVICE_ID --before 2026-01-01 --dry-run
 ```
 
-### 5. Work offline or keep all data 100% local
+### 5. Work offline, filter data, or check your environment
 
-Analyze an existing dump directory without touching a connected phone (`--skip-dump` is read-only by default), keep inference local with Ollama, or strip sensitive fields before calling a cloud model:
+Analyze an existing dump directory without touching a connected phone (`--skip-dump` is read-only by default), keep inference local with Ollama, sanitize or proxy prompts via optional Agent DLP (`agent-dlp`), or run read-only diagnostics with `doctor`:
 
 ```bash
 # Offline dry-run against an existing dump (no adb required)
@@ -119,15 +119,20 @@ uv run wizard.py audit --skip-dump ./android_audit --dry-run
 # Keep AI analysis 100% on-device via Ollama
 uv run wizard.py audit --agent ollama
 
-# Exclude categories or redact fields across initial and retry prompts
+# Exclude categories, redact fields, or enable Agent DLP sanitization / HTTPS proxy
 uv run wizard.py audit --exclude-category device_admins --redact private_dns_specifier
+uv run wizard.py audit --dlp-mode sanitize-required
+uv run wizard.py audit --agent openai --dlp-mode proxy-required --dlp-ca-bundle /path/to/ca-bundle.pem
+
+# Run read-only environment diagnostics (runtime, config, AI provider, DLP, ADB, SQLite, recovery)
+uv run wizard.py doctor
 ```
 
 ---
 
 ## Privacy & Safety at a Glance
 
-- **Cloud providers see your package list**: Cloud CLI/API agents receive the confirmed dump bundle (`packages_*.txt`, `running_services.txt`, etc.). Use `--agent ollama`, `custom_local`, `--exclude-category`, or `--redact` when you want stricter minimization.
+- **Cloud providers see your package list**: Cloud CLI/API agents receive the confirmed dump bundle (`packages_*.txt`, `running_services.txt`, etc.). Use `--agent ollama`, `custom_local`, `--exclude-category`, `--redact`, or optional `--dlp-mode` (`sanitize-required` / `proxy-required` via `agent-dlp`) when you want stricter minimization.
 - **Recovery JSON is always independent**: `audits/recovery/rollback_*.json` does not depend on SQLite—a missing, locked, or corrupt history database never blocks emergency `rollback`.
 - **Keep local artifacts private**: `audits/`, `android_audit/`, `audit_result.*`, `rollback_*.json`, `*.sqlite3*`, and `installation.key` contain personal app/device data and are listed in `.gitignore`.
 

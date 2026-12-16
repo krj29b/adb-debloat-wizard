@@ -158,7 +158,7 @@ uv run wizard.py rollback [OPTIONS] [FILE]
 
 ## `doctor`
 
-Run strictly read-only diagnostics covering the Python runtime/package version, configuration source, active AI provider readiness (without making network calls or echoing secrets), `adb` availability in `PATH`, SQLite history database health (creating neither a database nor an identity key), and `audits/recovery/` journal validity.
+Run strictly read-only diagnostics covering 7 checks: Python runtime/package version, configuration source, active AI provider readiness (without making network calls or echoing secrets), **Local DLP** readiness (`off`, `sanitize-required`, or `proxy-required` status/CA/reachability checks), `adb` availability in `PATH`, SQLite history database health (creating neither a database nor an identity key), and `audits/recovery/` journal validity.
 
 ```bash
 uv run wizard.py doctor [--lang LANG] [--config PATH] [--agent NAME] [--db PATH] [--recovery-dir DIR]
@@ -202,7 +202,25 @@ uv run wizard.py diff [--lang LANG] [--db PATH] --device DEVICE_ID --last
 uv run wizard.py diff [--lang LANG] [--db PATH] AUDIT_ID_1 AUDIT_ID_2
 ```
 
-### `db check` / `db backup` / `db prune`
+### `import`
+
+Import an existing dump directory and validated `audit_result.json` report into local SQLite history without enabling live device writes:
+
+```bash
+uv run wizard.py import [--lang LANG] [--db PATH] [--device DEVICE_ID | --serial SERIAL] [--captured-at ISO8601] AUDIT_DIR REPORT_JSON
+```
+
+| Option / Argument | Default | Description |
+| :--- | :--- | :--- |
+| `AUDIT_DIR` | Required | Existing dump directory containing package lists and `dump_meta.json` (if available). |
+| `REPORT_JSON` | Required | Path to an existing validated `audit_result.json` file. |
+| `--device DEVICE_ID` | `None` | Associate the import with an existing recorded device UUID (mutually exclusive with `--serial`). |
+| `--serial SERIAL` | From `dump_meta.json` | Explicit raw ADB serial to map via HMAC-SHA-256 (mutually exclusive with `--device`). |
+| `--captured-at ISO8601` | From `dump_meta.json` / mtime | Override snapshot capture timestamp (ISO-8601). |
+
+Imports are idempotent and never authorize future device modifications.
+
+### `db check` / `db backup` / `db prune` / `db sync-recovery` / `db recovery-index`
 
 ```bash
 # Run integrity, schema-version, and foreign-key checks
@@ -213,6 +231,12 @@ uv run wizard.py db backup [--lang LANG] [--db PATH] OUTPUT_PATH
 
 # Preview and manually delete old audits or one device's history
 uv run wizard.py db prune [--lang LANG] [--db PATH] [--device DEVICE_ID] [--before YYYY-MM-DD] [--delete-device] [--dry-run]
+
+# Index existing audits/recovery/rollback_*.json transactions into the rebuildable recovery_index table
+uv run wizard.py db sync-recovery [--lang LANG] [--db PATH] [--recovery-dir DIR]
+
+# List indexed recovery transactions (filtered optionally by device UUID and row limit)
+uv run wizard.py db recovery-index [--lang LANG] [--db PATH] [--device DEVICE_ID] [--limit 50]
 ```
 
 | Option (`db prune`) | Description |

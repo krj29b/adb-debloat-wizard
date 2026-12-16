@@ -13,7 +13,7 @@ When you run `adb-debloat-wizard audit` and confirm the **Data Transmission Prev
 
 **Important**:
 - Even with `--dry-run`, `audit` still sends the previewed bundle to the selected AI provider for analysis unless you cancel at the confirmation prompt.
-- `harden`, `rollback`, `devices`, `history`, `show`, `diff`, and `db` never contact any AI provider.
+- `harden`, `rollback`, `doctor`, `import`, `devices`, `history`, `show`, `diff`, `db`, and read-only `tui` never contact any AI provider (`tui --skip-dump` sends the reviewed audit bundle to the selected AI provider only after confirmation).
 
 ### Minimizing or Eliminating Cloud Transmission
 

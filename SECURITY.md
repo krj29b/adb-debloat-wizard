@@ -17,6 +17,7 @@ If you discover a security issue in `adb-debloat-wizard`, please avoid disclosin
 4. **Strict device serial binding**: Every device write and rollback binds to the exact `device_serial` verified by `require_adb_device()`. Imported dumps (`--skip-dump`) default to read-only dry-run unless `--allow-writes` is passed and `dump_meta.json` matches the live serial, freshness window, and per-profile package SHA-256 fingerprints.
 5. **Private file permissions & ACLs**: Newly created SQLite history databases, backups, and `installation.key` files are created exclusively (`O_CREAT | O_EXCL`) with owner-only permissions (`0o600` on POSIX, single-owner ACLs on Windows) without weakening or overwriting permissions on existing parent directories.
 6. **Zero automatic device changes**: All interactive package and setting selectors default to unchecked / `False`.
+7. **Fail-closed Agent DLP boundaries**: Optional `sanitize-required` mode resolves `agent-dlp` and policy files only from trusted absolute/explicit `PATH` locations (ignoring relative `PATH` entries) and aborts with zero provider calls on error, timeout, or prompt-contract damage. Optional `proxy-required` mode rejects CLI subprocesses and unverified endpoints, requires a loopback proxy URL without embedded credentials, verifies `agent-dlp status --json` and proxy reachability, and binds `httpx.Client(..., trust_env=False, verify=<CA SSLContext>)` with explicit CA verification and zero direct fallback.
 
 ## Leaked Secret or Accidental Exposure Response
 
