@@ -11,7 +11,9 @@ from textual.widgets import DataTable, Footer, Static
 
 from adb_debloat_wizard.i18n import t
 from adb_debloat_wizard.storage import resolve_db_path
+from adb_debloat_wizard.tui.browser import Browser
 from adb_debloat_wizard.tui.dashboard import RecentAudits, history_preference, recent_audits
+from adb_debloat_wizard.tui.history_view import Location
 
 _HEIGHT_BREAKPOINTS = [(0, "compact"), (30, "tall")]
 
@@ -26,6 +28,7 @@ class Dashboard(App[None]):
         self.config_path = config
         self.db_override = db
         self.audits = RecentAudits("")
+        self.bind("d", "devices", description=t("tui.devices"))
         self.bind("r", "reload", description=t("tui.refresh"))
         self.bind("q", "quit", description=t("tui.quit"))
 
@@ -38,7 +41,7 @@ class Dashboard(App[None]):
             yield Static(str(resolve_db_path(self.db_override).absolute()), markup=False, id="path")
             yield Static(id="preference")
         with Vertical(id="history"):
-            yield Static(t("tui.recent"), classes="heading")
+            yield Static(t("tui.recent"), classes="heading", id="recent")
             yield Static(id="notice", markup=False)
             yield Static(id="hint", markup=False)
             yield DataTable[Text](id="audits", cursor_type="row", zebra_stripes=True)
@@ -47,7 +50,8 @@ class Dashboard(App[None]):
         self.call_later(self.prepare_history)
 
     def prepare_history(self) -> None:
-        table = self.query_one(DataTable)
+        self.home = self.screen
+        table = self.home.query_one(DataTable)
         table.add_columns(
             t("history.col_captured_at"),
             t("history.col_device_id"),
@@ -60,31 +64,51 @@ class Dashboard(App[None]):
         )
         self.action_reload()
 
+    def action_devices(self) -> None:  # unref: ignore[unused-method]
+        if self.screen is self.home:
+            self.push_screen(Browser(self.db_override, Location("devices")))
+
+    def on_data_table_row_selected(  # unref: ignore[unused-method]
+        self, event: DataTable.RowSelected
+    ) -> None:
+        if self.screen is self.home:
+            for row in self.audits.rows:
+                if row.audit_id == event.row_key.value:
+                    self.push_screen(
+                        Browser(self.db_override, Location("snapshot", row.device_id, row.audit_id))
+                    )
+                    return
+
     @work(exclusive=True)
     async def action_reload(self) -> None:
-        notice = self.query_one("#notice", Static)
+        if self.screen is not self.home:
+            return
+        notice = self.home.query_one("#notice", Static)
         notice.update(t("tui.loading"))
         notice.display = True
         preference = await asyncio.to_thread(history_preference, self.config_path)
         audits = await asyncio.to_thread(recent_audits, self.db_override)
-        self.query_one("#preference", Static).update(preference)
+        self.home.query_one("#preference", Static).update(preference)
         self.show_audits(audits)
 
     def show_audits(self, audits: RecentAudits) -> None:
-        table = self.query_one(DataTable)
+        self.home.query_one("#recent", Static).update(
+            t("tui.recent") + (f"   ↵ {t('tui.open')}" if audits.rows else "")
+        )
+        table = self.home.query_one(DataTable)
         previous_row = table.cursor_row
         previous = self.audits.rows
         selected = previous[previous_row].audit_id if previous_row < len(previous) else None
         self.audits = audits
         table.clear()
-        notice = self.query_one("#notice", Static)
+        notice = self.home.query_one("#notice", Static)
         notice.update(audits.message)
         notice.display = bool(audits.message)
-        hint = self.query_one("#hint", Static)
+        hint = self.home.query_one("#hint", Static)
         hint.update(t("tui.save_hint"))
         hint.display = audits.show_save_hint
         table.display = bool(audits.rows)
-        self.query_one("#details", Static).display = bool(audits.rows)
+        self.home.query_one("#details", Static).display = bool(audits.rows)
         if not audits.rows:
             return
 
@@ -101,13 +125,14 @@ class Dashboard(App[None]):
                 key=row.audit_id,
             )
         table.move_cursor(row=target)
-        table.focus()
+        if self.screen is self.home:
+            table.focus()
         self.show_details(target)
 
     def show_details(self, index: int) -> None:
         if index < len(self.audits.rows):
             row = self.audits.rows[index]
-            self.query_one("#details", Static).update(
+            self.home.query_one("#details", Static).update(
                 f"{t('history.col_audit_id')}  {row.audit_id}\n"
                 f"{t('history.col_device_id')}  {row.device_id}"
             )

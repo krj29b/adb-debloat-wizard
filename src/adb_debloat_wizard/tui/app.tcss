@@ -84,3 +84,66 @@ Screen.compact #banner {
 Screen.compact #preference, Screen.compact #notice, Screen.compact #details {
     margin: 0;
 }
+
+Browser {
+    padding: 0 1;
+}
+
+#summary {
+    background: #193247;
+    color: #e0e9f2;
+    padding: 0 1;
+    max-height: 35%;
+    overflow-y: auto;
+}
+
+#warning {
+    color: #ffce8a;
+    padding: 0 1;
+}
+
+#search {
+    margin-top: 1;
+}
+
+#count {
+    color: #78ebcc;
+    padding: 0 1;
+}
+
+#records {
+    width: 1fr;
+    height: 1fr;
+    border: tall #294459;
+}
+
+#records:focus {
+    border: tall #78ebcc;
+}
+
+#records > .datatable--cursor {
+    color: #101923;
+    background: #78ebcc;
+    text-style: bold;
+}
+
+#preview {
+    width: 36%;
+    background: #162739;
+    padding: 1 2;
+}
+
+Screen.narrow #preview {
+    display: none;
+}
+
+#full-detail {
+    padding: 1 2;
+}
+
+.keys {
+    dock: bottom;
+    background: #193247;
+    color: #78ebcc;
+    padding: 0 1;
+}

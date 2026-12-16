@@ -270,10 +270,12 @@ def list_audits(
     conn: sqlite3.Connection,
     *,
     device_id: str | None = None,
-    limit: int = 20,
+    limit: int | None = 20,
 ) -> list[AuditSummary]:
-    """List recorded audits ordered newest-first by capture time and audit ID."""
-    if limit <= 0:
+    """List newest first. An explicit None requests the complete history."""
+    if limit is None:
+        limit = -1  # SQLite's unbounded LIMIT
+    elif limit <= 0:
         raise ValueError("limit must be positive.")
     resolved_device = resolve_device_id(conn, device_id) if device_id is not None else None
     where_clause = "WHERE a.device_id = ?" if resolved_device is not None else ""
