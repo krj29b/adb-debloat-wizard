@@ -25,6 +25,8 @@ For the offline Textual dashboard and browser, run `uv run pytest -q tests/test_
 
 For shared audit stages and Textual consent, run `uv run pytest -q tests/test_audit_workflow.py tests/test_tui_audit.py tests/test_planner_and_privacy.py tests/test_llm_api.py tests/test_dlp.py`. These tests use synthetic dumps and fake providers to cover frozen inputs, retry redaction, cancellation, exports and stale progress.
 
+For live selection and package review, run `uv run pytest -q tests/test_tui_review.py tests/test_tui_audit.py tests/test_history_cli.py tests/test_planner_and_privacy.py`. The fake ADB runner checks read commands and device serials. Tests exercise profile-specific choices, hidden rows, history and conflicting findings.
+
 Run individual test files, classes, or methods directly with compact output (`pyproject.toml` already configures `--tb=short`):
 
 ```bash

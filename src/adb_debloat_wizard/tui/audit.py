@@ -1,4 +1,4 @@
-"""Review a frozen import and explicitly approve one analysis from Textual."""
+"""Review a frozen capture and explicitly approve one analysis from Textual."""
 
 import asyncio
 from uuid import UUID, uuid4
@@ -12,6 +12,7 @@ from textual.widgets import Button, Static
 from adb_debloat_wizard.audit_workflow import (
     AuditOptions,
     AuditResult,
+    HistoryPolicy,
     PreparedAudit,
     Source,
     prepare_audit,
@@ -22,14 +23,30 @@ from adb_debloat_wizard.history import compute_prompt_template_hash
 from adb_debloat_wizard.i18n import t
 from adb_debloat_wizard.presentation import provider_preview
 from adb_debloat_wizard.progress import AuditCancelled, AuditControl, Progress
+from adb_debloat_wizard.tui.packages import PackageReview, source_label
 
 
-def review_text(request: PreparedAudit) -> str:
+def _profile_summary(request: PreparedAudit) -> str:
+    capture = request.capture
+    coverage = capture.dump_meta.profile_coverage if capture.dump_meta else {}
+    profiles = capture.known_profiles | capture.packages_by_profile.keys()
+    labels = [
+        f"{profile} ({t('tui.uncertain')})"
+        if coverage.get(profile) in ("partial", "unknown")
+        else profile
+        for profile in sorted(profiles)
+    ]
+    return f"{t('history.col_profiles')}  {', '.join(labels) or t('tui.unavailable')}"
+
+
+def review_text(request: PreparedAudit, history: HistoryPolicy) -> str:
     panels = provider_preview(request.provider, request.bundle.preview, request.dlp_preview)
     digest = compute_prompt_template_hash(request.options.prompt, template_text=request.template)
     return "\n".join(
         (
-            str(request.source.directory),
+            source_label(request.source),
+            _profile_summary(request),
+            t("live.save") if history.enabled else t("live.no_save"),
             *(panel.plain for panel in panels),
             t("audit.scope", digest=digest, attempts=request.options.retries + 1),
         )
@@ -49,10 +66,15 @@ def _status(event: Progress, agent: str) -> str:
 
 
 class AuditScreen(Screen[None]):
-    def __init__(self, source: Source, options: AuditOptions) -> None:
+    def __init__(
+        self, source: Source, options: AuditOptions, history: HistoryPolicy | None = None
+    ) -> None:
         super().__init__()
         self.source = source
         self.options = options
+        self.history = history if source.serial and history else HistoryPolicy()
+        self.packages_button = Button(t("review.open"), id="packages", variant="primary")
+        self.packages_button.display = False
         self.prepared: PreparedAudit | None = None
         self.result: AuditResult | None = None
         self.operation = uuid4()
@@ -63,13 +85,14 @@ class AuditScreen(Screen[None]):
         self.send_button = Button(t("audit.send"), id="send", variant="primary", disabled=True)
 
     def compose(self) -> ComposeResult:
-        yield Static(t("audit.title"), classes="heading")
+        yield Static(t("live.title") if self.source.serial else t("audit.title"), classes="heading")
         with VerticalScroll(id="review"):
             yield Static(id="disclosure", markup=False)
         yield Static(t("audit.preparing"), id="progress", markup=False)
         with Horizontal(id="controls"):
             yield self.cancel_button
             yield self.send_button
+            yield self.packages_button
         self.call_later(self.begin)
 
     def begin(self, approved: PreparedAudit | None = None) -> None:
@@ -105,11 +128,14 @@ class AuditScreen(Screen[None]):
                     self.offer(request)
             else:
                 result = await asyncio.to_thread(
-                    run_approved_audit, approved, control, separate_output=True
+                    run_approved_audit,
+                    approved,
+                    control,
+                    separate_output=source.serial is None,
+                    history=self.history,
                 )
                 if self.is_active_request(token, source):
-                    self.result = result
-                    self.finish(t("audit.done", directory=result.output.absolute()))
+                    self.show_result(result)
         except Exception as exc:
             # Textual would otherwise render worker tracebacks with sensitive locals.
             if self.is_active_request(token, source):
@@ -120,6 +146,17 @@ class AuditScreen(Screen[None]):
                 if self.quit_requested:
                     self.app.exit()
 
+    def show_result(self, result: AuditResult) -> None:
+        self.result = result
+        message = t("audit.done", directory=result.output.absolute())
+        if result.history.saved:
+            message += "\n" + t("live.saved")
+        elif result.history.missing_key or result.history.error is not None:
+            message += "\n" + t("live.warning")
+        self.finish(message)
+        self.packages_button.display = True
+        self.packages_button.focus()
+
     def show_error(self, exc: Exception, *, preparing: bool) -> None:
         if self.control.cancelled.is_set() or isinstance(exc, AuditCancelled):
             self.finish(t("audit.stopped"))
@@ -129,7 +166,7 @@ class AuditScreen(Screen[None]):
             self.finish(t("audit.prepare_failed") if preparing else t("audit.failed"))
 
     def offer(self, request: PreparedAudit) -> None:
-        self.query_one("#disclosure", Static).update(review_text(request))
+        self.query_one("#disclosure", Static).update(review_text(request, self.history))
         self.query_one("#progress", Static).update(
             t("step34.confirm_send", agent=request.provider.name)
         )
@@ -161,6 +198,8 @@ class AuditScreen(Screen[None]):
     def on_button_pressed(self, event: Button.Pressed) -> None:  # unref: ignore[unused-method]
         if event.button is self.cancel_button:
             self.back()
+        elif event.button is self.packages_button and self.result is not None:
+            self.app.push_screen(PackageReview(self.source, self.result))
         elif event.button is self.send_button and self.prepared is not None and not self.busy:
             request, self.prepared = self.prepared, None
             if self.source != request.source or self.options != request.options:

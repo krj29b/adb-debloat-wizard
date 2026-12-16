@@ -9,12 +9,13 @@ from textual.app import App, ComposeResult
 from textual.containers import Horizontal, Vertical
 from textual.widgets import DataTable, Footer, Static
 
-from adb_debloat_wizard.audit_workflow import AuditOptions, Source
+from adb_debloat_wizard.audit_workflow import AuditOptions, HistoryPolicy, Source
 from adb_debloat_wizard.i18n import t
 from adb_debloat_wizard.storage import resolve_db_path
 from adb_debloat_wizard.tui.audit import AuditScreen
 from adb_debloat_wizard.tui.browser import Browser
 from adb_debloat_wizard.tui.dashboard import RecentAudits, history_preference, recent_audits
+from adb_debloat_wizard.tui.devices import DevicePicker
 from adb_debloat_wizard.tui.history_view import Location
 
 _HEIGHT_BREAKPOINTS = [(0, "compact"), (30, "tall")]
@@ -31,9 +32,11 @@ class Dashboard(App[None]):
         db: Path | None,
         *,
         audit: tuple[Path, AuditOptions] | None = None,
+        live: tuple[AuditOptions, HistoryPolicy] | None = None,
     ) -> None:
         super().__init__()
         self.pending_audit = audit
+        self.pending_live = live
         self.config_path = config
         self.db_override = db
         self.audits = RecentAudits("")
@@ -71,7 +74,11 @@ class Dashboard(App[None]):
         self.watch(
             table, "cursor_coordinate", lambda: self.show_details(table.cursor_row), init=False
         )
-        if self.pending_audit is None:
+        if self.pending_live is not None:
+            options, policy = self.pending_live
+            self.pending_live = None
+            self.push_screen(DevicePicker(options, policy), self.after_audit)
+        elif self.pending_audit is None:
             self.action_reload()
         else:
             directory, options = self.pending_audit
@@ -82,7 +89,7 @@ class Dashboard(App[None]):
         self.action_reload()
 
     async def action_quit(self) -> None:
-        if isinstance(self.screen, AuditScreen) and self.screen.busy:
+        if isinstance(self.screen, (AuditScreen, DevicePicker)) and self.screen.busy:
             self.screen.stop(quit_app=True)
         else:
             await super().action_quit()

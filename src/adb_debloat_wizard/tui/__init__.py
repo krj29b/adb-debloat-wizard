@@ -3,13 +3,17 @@
 import sys
 from pathlib import Path
 
-from adb_debloat_wizard.audit_workflow import AuditOptions
+from adb_debloat_wizard.audit_workflow import AuditOptions, HistoryPolicy
 from adb_debloat_wizard.i18n import t
 from adb_debloat_wizard.recovery import EXIT_ERROR
 
 
 def run_dashboard(
-    config: Path | None, db: Path | None, *, audit: tuple[Path, AuditOptions] | None = None
+    config: Path | None,
+    db: Path | None,
+    *,
+    audit: tuple[Path, AuditOptions] | None = None,
+    live: tuple[AuditOptions, HistoryPolicy] | None = None,
 ) -> None:
     if not (sys.stdin.isatty() and sys.stdout.isatty()):
         print(t("tui.terminal_required"), file=sys.stderr)
@@ -17,4 +21,4 @@ def run_dashboard(
 
     from adb_debloat_wizard.tui.app import Dashboard
 
-    Dashboard(config, db, audit=audit).run()
+    Dashboard(config, db, audit=audit, live=live).run()
