@@ -11,15 +11,11 @@ from adb_debloat_wizard.i18n import t
 from adb_debloat_wizard.recovery import DEFAULT_RECOVERY_DIR
 
 
-def _add_audit_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
-    p_audit = sub.add_parser("audit", help=t("cli.audit_help"))
-    p_audit.add_argument("--lang", type=str, default=argparse.SUPPRESS, help=t("cli.lang_help"))
-    p_audit.add_argument("--config", type=Path, default=None, help=t("cli.config_help"))
+def _add_analysis_options(p_audit: argparse.ArgumentParser) -> None:
     p_audit.add_argument("--prompt", type=Path, default=None, help=t("cli.prompt_help"))
     p_audit.add_argument("--agent", type=str, default=None, help=t("cli.agent_help"))
     p_audit.add_argument("--model", type=str, default=None, help=t("cli.model_help"))
     p_audit.add_argument("--skip-dump", type=Path, default=None, help=t("cli.skip_dump_help"))
-    p_audit.add_argument("--allow-writes", action="store_true", help=t("cli.allow_writes_help"))
     p_audit.add_argument(
         "--exclude-category",
         action="append",
@@ -55,6 +51,14 @@ def _add_audit_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) 
         help=t("cli.dlp_proxy_no_local_sanitize_help"),
     )
     p_audit.add_argument("--retries", type=int, default=1, help=t("cli.retries_help"))
+
+
+def _add_audit_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    p_audit = sub.add_parser("audit", help=t("cli.audit_help"))
+    p_audit.add_argument("--lang", type=str, default=argparse.SUPPRESS, help=t("cli.lang_help"))
+    p_audit.add_argument("--config", type=Path, default=None, help=t("cli.config_help"))
+    _add_analysis_options(p_audit)
+    p_audit.add_argument("--allow-writes", action="store_true", help=t("cli.allow_writes_help"))
     p_audit.add_argument("--dry-run", action="store_true", help=t("cli.dry_run_audit_help"))
     p_audit.add_argument("--db", type=Path, default=None, help=t("cli.db_help"))
     hist_grp = p_audit.add_mutually_exclusive_group()
@@ -189,6 +193,7 @@ def parse_args() -> argparse.Namespace:
     tui = sub.add_parser("tui", help=t("cli.tui_help"))
     tui.add_argument("--lang", default=argparse.SUPPRESS, help=t("cli.lang_help"))
     tui.add_argument("--config", type=Path, help=t("cli.config_help"))
+    _add_analysis_options(tui)
     tui.add_argument("--db", type=Path, help=t("cli.db_help"))
 
     return parser.parse_args()

@@ -9,8 +9,10 @@ from textual.app import App, ComposeResult
 from textual.containers import Horizontal, Vertical
 from textual.widgets import DataTable, Footer, Static
 
+from adb_debloat_wizard.audit_workflow import AuditOptions, Source
 from adb_debloat_wizard.i18n import t
 from adb_debloat_wizard.storage import resolve_db_path
+from adb_debloat_wizard.tui.audit import AuditScreen
 from adb_debloat_wizard.tui.browser import Browser
 from adb_debloat_wizard.tui.dashboard import RecentAudits, history_preference, recent_audits
 from adb_debloat_wizard.tui.history_view import Location
@@ -23,8 +25,15 @@ class Dashboard(App[None]):
     VERTICAL_BREAKPOINTS = _HEIGHT_BREAKPOINTS
     ENABLE_COMMAND_PALETTE = False
 
-    def __init__(self, config: Path | None, db: Path | None) -> None:
+    def __init__(
+        self,
+        config: Path | None,
+        db: Path | None,
+        *,
+        audit: tuple[Path, AuditOptions] | None = None,
+    ) -> None:
         super().__init__()
+        self.pending_audit = audit
         self.config_path = config
         self.db_override = db
         self.audits = RecentAudits("")
@@ -62,7 +71,21 @@ class Dashboard(App[None]):
         self.watch(
             table, "cursor_coordinate", lambda: self.show_details(table.cursor_row), init=False
         )
+        if self.pending_audit is None:
+            self.action_reload()
+        else:
+            directory, options = self.pending_audit
+            self.pending_audit = None
+            self.push_screen(AuditScreen(Source(directory.absolute()), options), self.after_audit)
+
+    def after_audit(self, _: None) -> None:
         self.action_reload()
+
+    async def action_quit(self) -> None:
+        if isinstance(self.screen, AuditScreen) and self.screen.busy:
+            self.screen.stop(quit_app=True)
+        else:
+            await super().action_quit()
 
     def action_devices(self) -> None:  # unref: ignore[unused-method]
         if self.screen is self.home:

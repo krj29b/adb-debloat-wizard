@@ -39,6 +39,18 @@ Open the read-only dashboard in an interactive terminal. It shows the resolved S
 
 The dashboard works offline without ADB or an AI provider. Opening it does not enable history, initialize a database, migrate records or create an installation key. To record a future live audit, use `audit --history`. If you selected a custom database, pass the same `--db` path to both commands.
 
+### Analyze an existing dump
+
+```bash
+uv run wizard.py tui --skip-dump ./android_audit --exclude-category device_admins --redact private_dns_specifier
+```
+
+`--skip-dump DIR` opens a review screen before the dashboard. It accepts the same provider, model, prompt, retry, exclusion, redaction and DLP options as `audit`. Preparing the preview can run the configured local sanitizer or check the loopback proxy. The wizard waits for approval before sending the audit to the selected agent.
+
+Review the source path, destination, categories, file and byte counts, filters, prompt template hash and attempt limit. **Cancel** has focus by default. Press **Tab** to focus **Send for analysis**, then **Enter** to approve. The wizard uses the reviewed data and template for retries, even if the files change. During analysis, **Esc** requests cancellation and **Q** requests cancellation followed by exit. An in-flight call can finish or time out. Cancellation cannot recall data already sent.
+
+Successful analysis creates `audit_result.json` and `audit_result.md` together in a fresh `audits/audit_*/` directory under the working directory. Imported reports are left in place. This workflow does not contact ADB, apply changes or save a history snapshot. Press **Esc** to return to the dashboard.
+
 ---
 
 ## `audit`

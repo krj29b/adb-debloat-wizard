@@ -6,6 +6,8 @@
 # to the full default pytest suite.
 "src/adb_debloat_wizard/llm_api.py" = ["tests/test_llm_api.py"]
 "src/adb_debloat_wizard/agent.py" = [
+    "tests/test_audit_workflow.py",
+    "tests/test_tui_audit.py",
     "tests/test_dlp.py",
     "tests/test_llm_api.py",
     "tests/test_planner_and_privacy.py",
@@ -13,6 +15,8 @@
 ]
 "src/adb_debloat_wizard/dlp.py" = ["tests/test_dlp.py"]
 "src/adb_debloat_wizard/capture.py" = [
+    "tests/test_audit_workflow.py",
+    "tests/test_tui_audit.py",
     "tests/test_planner_and_privacy.py",
     "tests/test_history_and_diff.py",
     "tests/test_wizard.py",
@@ -31,6 +35,8 @@
     "tests/test_wizard.py",
 ]
 "src/adb_debloat_wizard/commands/audit.py" = [
+    "tests/test_audit_workflow.py",
+    "tests/test_tui_audit.py",
     "tests/test_dlp.py",
     "tests/test_operations_and_cli.py",
     "tests/test_history_cli.py",
@@ -43,6 +49,8 @@
 ]
 "src/adb_debloat_wizard/commands/history.py" = ["tests/test_history_cli.py"]
 "src/adb_debloat_wizard/commands/parser.py" = [
+    "tests/test_audit_workflow.py",
+    "tests/test_tui_audit.py",
     "tests/test_tui_app.py",
     "tests/test_wizard.py",
     "tests/test_history_cli.py",
@@ -54,6 +62,8 @@
 ]
 "src/adb_debloat_wizard/operations.py" = ["tests/test_operations_and_cli.py"]
 "src/adb_debloat_wizard/presentation.py" = [
+    "tests/test_audit_workflow.py",
+    "tests/test_tui_audit.py",
     "tests/test_operations_and_cli.py",
     "tests/test_recovery.py",
     "tests/test_wizard.py",
@@ -64,6 +74,8 @@
     "tests/test_wizard.py",
 ]
 "src/adb_debloat_wizard/locales/" = [
+    "tests/test_audit_workflow.py",
+    "tests/test_tui_audit.py",
     "tests/test_tui_history.py",
     "tests/test_tui_app.py",
     "tests/test_planner_and_privacy.py",
@@ -71,7 +83,20 @@
     "tests/test_wizard.py",
 ]
 "src/adb_debloat_wizard/prompt.md" = ["tests/test_wizard.py"]
-"src/adb_debloat_wizard/tui/" = ["tests/test_tui_app.py", "tests/test_tui_history.py"]
+"src/adb_debloat_wizard/audit_workflow.py" = [
+    "tests/test_audit_workflow.py",
+    "tests/test_tui_audit.py",
+    "tests/test_history_cli.py",
+    "tests/test_dlp.py",
+    "tests/test_planner_and_privacy.py",
+    "tests/test_operations_and_cli.py",
+]
+"src/adb_debloat_wizard/commands/devices.py" = ["tests/test_audit_workflow.py", "tests/test_wizard.py"]
+"src/adb_debloat_wizard/commands/progress.py" = ["tests/test_audit_workflow.py", "tests/test_llm_api.py", "tests/test_planner_and_privacy.py", "tests/test_dlp.py"]
+"src/adb_debloat_wizard/progress.py" = ["tests/test_audit_workflow.py", "tests/test_tui_audit.py", "tests/test_llm_api.py", "tests/test_dlp.py"]
+"tests/test_audit_workflow.py" = ["tests/test_audit_workflow.py"]
+"tests/test_tui_audit.py" = ["tests/test_tui_audit.py"]
+"src/adb_debloat_wizard/tui/" = ["tests/test_tui_audit.py", "tests/test_tui_app.py", "tests/test_tui_history.py"]
 "tests/test_tui_history.py" = ["tests/test_tui_history.py"]
 "tests/test_tui_app.py" = ["tests/test_tui_app.py"]
 "src/adb_debloat_wizard/storage/" = [
@@ -82,6 +107,8 @@
     "tests/test_history_cli.py",
 ]
 "src/adb_debloat_wizard/history.py" = [
+    "tests/test_audit_workflow.py",
+    "tests/test_tui_audit.py",
     "tests/test_tui_history.py",
     "tests/test_history_and_diff.py",
     "tests/test_history_cli.py",

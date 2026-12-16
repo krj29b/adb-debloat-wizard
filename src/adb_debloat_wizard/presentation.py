@@ -5,9 +5,12 @@ from __future__ import annotations
 from collections.abc import Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING
+from urllib.parse import urlsplit
 
+from rich.markup import escape
 from rich.panel import Panel
 from rich.table import Table
+from rich.text import Text
 
 from adb_debloat_wizard.adb import APPOPS_RESTRICT_OPS, HardeningOption, build_rollback_adb_commands
 from adb_debloat_wizard.agent import BundlePreview, ProviderSummary
@@ -78,56 +81,67 @@ def print_report_tables(report: AuditReport) -> None:
         console.print(tbl)
 
 
+def _preview_destination(provider: ProviderSummary) -> str:
+    if provider.kind == "cli":
+        return provider.destination
+    url = urlsplit(provider.destination)
+    return url._replace(netloc=url.netloc.rsplit("@", 1)[-1], query="", fragment="").geturl()
+
+
+def provider_preview(
+    provider: ProviderSummary,
+    preview: BundlePreview,
+    dlp_preview: DlpPreviewSummary | None = None,
+) -> tuple[Text, ...]:
+    """Only localized templates supply markup. Never include API credentials or headers."""
+    summary = t(
+        "step34.preview_panel",
+        agent=escape(provider.name),
+        kind=provider.kind,
+        destination=escape(_preview_destination(provider)),
+        model=escape(provider.model or "—"),
+        categories=escape(", ".join(preview.categories) or "—"),
+        files=len(preview.files),
+        bytes=preview.total_bytes,
+        excluded=escape(", ".join(preview.excluded_categories) or "—"),
+        redacted=escape(", ".join(preview.redacted_fields) or "—"),
+    )
+    panels = [Text.from_markup(summary, emoji=False)]
+    if dlp_preview is None:
+        return tuple(panels)
+    if dlp_preview.mode == "proxy-required":
+        details = t(
+            "step34.dlp_proxy_preview_panel",
+            mode=dlp_preview.mode,
+            proxy_url=escape(dlp_preview.proxy_url or "-"),
+            local_sanitize="on" if dlp_preview.local_sanitized else "off",
+            bytes=dlp_preview.sanitized_prompt_bytes,
+            redactions=dlp_preview.redaction_count,
+            packages=dlp_preview.retained_packages,
+        )
+    else:
+        details = t(
+            "step34.dlp_preview_panel",
+            mode=dlp_preview.mode,
+            policy=escape(dlp_preview.policy_file or "default"),
+            bytes=dlp_preview.sanitized_prompt_bytes,
+            redactions=dlp_preview.redaction_count,
+            packages=dlp_preview.retained_packages,
+        )
+    panels.append(Text.from_markup(details, emoji=False))
+    return tuple(panels)
+
+
 def print_provider_preview(
     provider: ProviderSummary,
     preview: BundlePreview,
     *,
     dlp_preview: DlpPreviewSummary | None = None,
 ) -> None:
-    console.print(
-        Panel.fit(
-            t(
-                "step34.preview_panel",
-                agent=provider.name,
-                kind=provider.kind,
-                destination=provider.destination,
-                model=provider.model or "configured",
-                categories=", ".join(preview.categories) or "none",
-                files=len(preview.files),
-                bytes=preview.total_bytes,
-                excluded=", ".join(preview.excluded_categories) or "none",
-                redacted=", ".join(preview.redacted_fields) or "none",
-            )
-        )
-    )
-    if dlp_preview is not None:
-        if dlp_preview.mode == "proxy-required":
-            console.print(
-                Panel.fit(
-                    t(
-                        "step34.dlp_proxy_preview_panel",
-                        mode=dlp_preview.mode,
-                        proxy_url=dlp_preview.proxy_url or "-",
-                        local_sanitize="on" if dlp_preview.local_sanitized else "off",
-                        bytes=dlp_preview.sanitized_prompt_bytes,
-                        redactions=dlp_preview.redaction_count,
-                        packages=dlp_preview.retained_packages,
-                    )
-                )
-            )
-        else:
-            console.print(
-                Panel.fit(
-                    t(
-                        "step34.dlp_preview_panel",
-                        mode=dlp_preview.mode,
-                        policy=dlp_preview.policy_file or "default",
-                        bytes=dlp_preview.sanitized_prompt_bytes,
-                        redactions=dlp_preview.redaction_count,
-                        packages=dlp_preview.retained_packages,
-                    )
-                )
-            )
+    panels = provider_preview(provider, preview, dlp_preview)
+    panels[0].append("\n" + t("step34.dry_run_note"))
+    for panel in panels:
+        console.print(Panel.fit(panel))
 
 
 def print_planned_disable(items: Sequence[SafePackageFinding]) -> None:

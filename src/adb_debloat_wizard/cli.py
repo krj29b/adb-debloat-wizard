@@ -184,7 +184,13 @@ def main() -> None:
     if args.command == "tui":
         from adb_debloat_wizard.tui import run_dashboard
 
-        run_dashboard(args.config, args.db)
+        if args.skip_dump is None:
+            run_dashboard(args.config, args.db)
+        else:
+            cfg = _audit.load_audit_config(args.config)
+            run_dashboard(
+                args.config, args.db, audit=(args.skip_dump, _audit.audit_options(cfg, args))
+            )
         return
     if args.command == "rollback":
         run_rollback(args.file, dry_run=args.dry_run)

@@ -147,3 +147,36 @@ Screen.narrow #preview {
     color: #78ebcc;
     padding: 0 1;
 }
+
+AuditScreen {
+    padding: 1 2;
+}
+
+#review {
+    height: 1fr;
+    background: #162739;
+    border: tall #294459;
+    padding: 0 1;
+}
+
+#review:focus {
+    border: tall #78ebcc;
+}
+
+#progress {
+    color: #ffce8a;
+    margin: 1 0;
+}
+
+#controls {
+    height: auto;
+    align-horizontal: right;
+}
+
+#controls Button {
+    margin-left: 1;
+}
+
+#controls Button:focus {
+    border: tall #78ebcc;
+}
