@@ -20,6 +20,7 @@ When you run `adb-debloat-wizard audit` and confirm the **Data Transmission Prev
 - **100% on-device / local**: Use `--agent ollama` (local OpenAI-compatible server) or `custom_local`.
 - **Exclude categories**: Pass `--exclude-category <name>` (repeatable) to omit `users`, `packages`, `services`, `device_admins`, `special_access`, or `privacy_settings`.
 - **Redact fields**: Pass `--redact <field>` (repeatable) to replace matching `key=value` entries with `[REDACTED]` across both the initial prompt and all validation retry prompts.
+- **Optional local DLP sanitization**: Set `dlp.mode: sanitize-required` (or pass `--dlp-mode sanitize-required`) when `agent-dlp` (`0.8.0` / rev `178cb7f`) is installed locally to scan and redact sensitive patterns in the complete prompt before every attempt (fail-closed, zero unsanitized fallback, no stored prompt or replacement maps). Note that local sanitization provides **reduced disclosure**—installed Android package identifiers remain visible for analysis and can still fingerprint a device or user, and external CLI agents may make independent tool/network calls outside the wizard's prompt.
 
 ## What Is Stored Locally on Disk
 

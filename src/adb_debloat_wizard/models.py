@@ -36,6 +36,7 @@ type StandbyBucket = Literal[
 type SettingNamespace = Literal["global", "secure", "system"]
 type EntryStatus = Literal["pending", "completed", "failed", "uncertain", "rolled_back", "conflict"]
 type PackageEnabledOverride = Literal["default", "enabled", "unknown"]
+type DlpMode = Literal["off", "sanitize-required"]
 
 
 class CliAgentConfig(BaseModel):
@@ -75,11 +76,22 @@ class HistoryConfig(BaseModel):
     include_reasons: bool = False
 
 
+class DlpConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    mode: DlpMode = "off"
+    executable: str = Field(default="agent-dlp", min_length=1)
+    policy_file: str | None = None
+    timeout_seconds: int = Field(default=30, ge=5, le=300)
+    max_output_bytes: int = Field(default=5_000_000, ge=65_536, le=50_000_000)
+
+
 class WrapperConfig(BaseModel):
     language: str = "en"
     active_agent: str
     agents: dict[str, AgentConfig]
     history: HistoryConfig = Field(default_factory=HistoryConfig)
+    dlp: DlpConfig = Field(default_factory=DlpConfig)
 
     @model_validator(mode="after")
     def check_active_exists(self) -> WrapperConfig:

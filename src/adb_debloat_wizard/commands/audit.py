@@ -15,14 +15,16 @@ import yaml
 from pydantic import ValidationError
 
 from adb_debloat_wizard.adb import allocate_audit_dir
-from adb_debloat_wizard.agent import describe_provider, freeze_audit_bundle
+from adb_debloat_wizard.agent import build_prompt, describe_provider, freeze_audit_bundle
 from adb_debloat_wizard.capture import AuditCapture, FrozenAuditBundle, load_audit_capture
 from adb_debloat_wizard.config import ConfigNotFoundError, load_wrapper_config
+from adb_debloat_wizard.dlp import DlpError, DlpPreviewSummary, sanitize_prompt_with_dlp
 from adb_debloat_wizard.history import AuditSnapshot
 from adb_debloat_wizard.i18n import console, set_language, t
 from adb_debloat_wizard.models import (
     ApiAgentConfig,
     AuditReport,
+    DlpConfig,
     PackageFinding,
     RollbackEntry,
     SafePackageFinding,
@@ -70,6 +72,7 @@ def confirm_provider_transmission(
     redact_fields: Sequence[str],
     *,
     frozen_bundle: FrozenAuditBundle | None = None,
+    dlp_preview: DlpPreviewSummary | None = None,
 ) -> bool:
     provider = describe_provider(agent_name, agent_cfg)  # type: ignore[arg-type]
     bundle = frozen_bundle or freeze_audit_bundle(
@@ -77,7 +80,7 @@ def confirm_provider_transmission(
         exclude_categories=exclude_categories,
         redact_fields=redact_fields,
     )
-    print_provider_preview(provider, bundle.preview)
+    print_provider_preview(provider, bundle.preview, dlp_preview=dlp_preview)
     if not questionary.confirm(t("step34.confirm_send", agent=agent_name), default=False).ask():
         console.print(t("step34.send_cancelled"))
         return False
@@ -267,6 +270,38 @@ def _execute_audit_actions(
     )
 
 
+def _resolve_dlp_config(cfg: WrapperConfig, args: argparse.Namespace) -> DlpConfig:
+    updates: dict[str, object] = {}
+    if getattr(args, "dlp_mode", None) is not None:
+        updates["mode"] = args.dlp_mode
+    if getattr(args, "dlp_policy", None) is not None:
+        updates["policy_file"] = str(args.dlp_policy)
+    if getattr(args, "dlp_executable", None) is not None:
+        updates["executable"] = args.dlp_executable
+    return cfg.dlp.model_copy(update=updates) if updates else cfg.dlp
+
+
+def _prepare_dlp_initial_prompt(
+    args: argparse.Namespace,
+    audit_dir: Path,
+    frozen_bundle: FrozenAuditBundle,
+    dlp_cfg: DlpConfig,
+) -> tuple[DlpPreviewSummary | None, str | None]:
+    if dlp_cfg.mode != "sanitize-required":
+        return None, None
+    raw_initial = build_prompt(args.prompt, audit_dir, frozen_bundle=frozen_bundle)
+    try:
+        sanitized = sanitize_prompt_with_dlp(
+            raw_initial,
+            dlp_cfg,
+            bundle_text=frozen_bundle.rendered_bundle,
+        )
+    except DlpError as exc:
+        console.print(f"[bold red]{exc}[/bold red]")
+        sys.exit(EXIT_ERROR)
+    return sanitized.preview, sanitized.prompt
+
+
 def run_audit_command(args: argparse.Namespace, deps: AuditDeps) -> None:
     cfg = _load_audit_config(args.config)
     set_language(args.lang or cfg.language)
@@ -274,6 +309,7 @@ def run_audit_command(args: argparse.Namespace, deps: AuditDeps) -> None:
     save_history = _resolve_history_preference(args, cfg)
 
     agent_name, agent_cfg = _resolve_agent_config(cfg, args)
+    dlp_cfg = _resolve_dlp_config(cfg, args)
     audit_dir, adb, serial = _prepare_audit_source(args, deps)
 
     exclude_cats = args.exclude_category or []
@@ -283,27 +319,37 @@ def run_audit_command(args: argparse.Namespace, deps: AuditDeps) -> None:
         exclude_categories=exclude_cats,
         redact_fields=redact_fields,
     )
+    dlp_preview, initial_sanitized_prompt = _prepare_dlp_initial_prompt(
+        args, audit_dir, frozen_bundle, dlp_cfg
+    )
+    confirm_kwargs: dict[str, object] = {"frozen_bundle": frozen_bundle}
+    if dlp_preview is not None:
+        confirm_kwargs["dlp_preview"] = dlp_preview
     if not deps.confirm_provider_transmission(
         agent_name,
         agent_cfg,
         audit_dir,
         exclude_cats,
         redact_fields,
-        frozen_bundle=frozen_bundle,
+        **confirm_kwargs,
     ):
         return
 
-    report = deps.run_agent_with_retry(
-        agent_name=agent_name,
-        agent_cfg=agent_cfg,
-        base_prompt=args.prompt,
-        audit_dir=audit_dir,
-        retries=args.retries,
-        exclude_categories=exclude_cats,
-        redact_fields=redact_fields,
-        frozen_bundle=frozen_bundle,
-        audit_capture=capture,
-    )
+    retry_kwargs: dict[str, object] = {
+        "agent_name": agent_name,
+        "agent_cfg": agent_cfg,
+        "base_prompt": args.prompt,
+        "audit_dir": audit_dir,
+        "retries": args.retries,
+        "exclude_categories": exclude_cats,
+        "redact_fields": redact_fields,
+        "frozen_bundle": frozen_bundle,
+        "audit_capture": capture,
+    }
+    if dlp_cfg.mode == "sanitize-required":
+        retry_kwargs["dlp_config"] = dlp_cfg
+        retry_kwargs["initial_sanitized_prompt"] = initial_sanitized_prompt
+    report = deps.run_agent_with_retry(**retry_kwargs)
     _write_audit_artifacts(audit_dir, report)
     if save_history and serial is not None:
         _persist_audit_history(

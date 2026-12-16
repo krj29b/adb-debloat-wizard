@@ -97,6 +97,31 @@ agents:
 
 ---
 
+## Optional Local DLP Sanitization (`dlp`, Agent DLP `0.8.0` / rev `178cb7f`)
+
+`adb-debloat-wizard` can optionally filter the full outgoing audit prompt (including custom `prompt.md`, JSON Schema, audit bundle, and retry error feedback) through a separately installed `agent-dlp` binary (`agent-dlp sanitize --stdin`) before sending it to any CLI or HTTP API provider:
+
+```yaml
+dlp:
+  mode: off                # "off" (default) or "sanitize-required"
+  executable: agent-dlp    # bare command name in PATH or trusted absolute path
+  policy_file: null        # optional path to a local policy TOML file
+  timeout_seconds: 30      # 5–300 seconds
+  max_output_bytes: 5000000
+```
+
+| Field | Default | Description |
+| :--- | :--- | :--- |
+| `mode` | `"off"` | `"off"` skips local DLP; `"sanitize-required"` requires `agent-dlp sanitize --stdin` to succeed on every attempt (fail-closed: missing binary, relative path, missing policy, timeout, refusal, invalid UTF-8, or broken prompt/package contract aborts with zero provider calls). |
+| `executable` | `"agent-dlp"` | Bare executable name resolved from absolute `PATH` entries (relative/`.` `PATH` entries are ignored) or an explicit absolute path. Overrideable via `--dlp-executable`. |
+| `policy_file` | `null` | Optional local policy TOML passed via `--dlp-policy-file`. Overrideable via `--dlp-policy`. |
+| `timeout_seconds` | `30` | Subprocess timeout in seconds (`5`–`300`). |
+| `max_output_bytes` | `5000000` | Maximum accepted UTF-8 stdout bytes (`65536`–`50000000`). |
+
+> **Reduced-disclosure notice**: Standalone `agent-dlp sanitize --stdin` inserts irreversible category markers (such as `[REDACTED:EMAIL_ADDRESS]` or `[REDACTED:IP_ADDRESS]`) while preserving Android package identifiers and schema structure so `AuditReport` validation and planning still work. Because an application inventory can still identify a user, combine local DLP with `--exclude-category` / `--redact` or use an on-device model (`ollama` / `custom_local`) when strict privacy is required. Note also that external CLI agents may still initiate independent context or network requests outside the supplied prompt.
+
+---
+
 ## Prompt Customization (`prompt.md`)
 
 The default audit instructions are bundled inside the package at `src/adb_debloat_wizard/prompt.md` (covering leftover data from uninstalled apps, cross-profile duplicates between `u0` and Shelter `u10`, OEM/carrier bloatware & telemetry, and unjustified background services).

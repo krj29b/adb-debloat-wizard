@@ -34,6 +34,7 @@ from adb_debloat_wizard.storage.history import PrunePreview, RecoveryIndexEntry
 
 if TYPE_CHECKING:
     from adb_debloat_wizard.commands.doctor import DoctorCheck
+    from adb_debloat_wizard.dlp import DlpPreviewSummary
 
 
 def render_markdown(report: AuditReport) -> str:
@@ -77,7 +78,12 @@ def print_report_tables(report: AuditReport) -> None:
         console.print(tbl)
 
 
-def print_provider_preview(provider: ProviderSummary, preview: BundlePreview) -> None:
+def print_provider_preview(
+    provider: ProviderSummary,
+    preview: BundlePreview,
+    *,
+    dlp_preview: DlpPreviewSummary | None = None,
+) -> None:
     console.print(
         Panel.fit(
             t(
@@ -94,6 +100,19 @@ def print_provider_preview(provider: ProviderSummary, preview: BundlePreview) ->
             )
         )
     )
+    if dlp_preview is not None:
+        console.print(
+            Panel.fit(
+                t(
+                    "step34.dlp_preview_panel",
+                    mode=dlp_preview.mode,
+                    policy=dlp_preview.policy_file or "default",
+                    bytes=dlp_preview.sanitized_prompt_bytes,
+                    redactions=dlp_preview.redaction_count,
+                    packages=dlp_preview.retained_packages,
+                )
+            )
+        )
 
 
 def print_planned_disable(items: Sequence[SafePackageFinding]) -> None:

@@ -18,6 +18,7 @@ from pydantic import ValidationError
 
 from adb_debloat_wizard import PACKAGE_NAME, __version__
 from adb_debloat_wizard.config import ConfigNotFoundError, load_config_text, load_wrapper_config
+from adb_debloat_wizard.dlp import DlpError, resolve_dlp_executable, resolve_dlp_policy_file
 from adb_debloat_wizard.i18n import t
 from adb_debloat_wizard.models import ApiAgentConfig, CliAgentConfig, WrapperConfig
 from adb_debloat_wizard.presentation import print_doctor_report
@@ -246,6 +247,26 @@ def _check_recovery_dir(recovery_dir: Path) -> DoctorCheck:
     )
 
 
+def _check_dlp(cfg: WrapperConfig) -> DoctorCheck:
+    label = t("doctor.check_dlp")
+    if cfg.dlp.mode == "off":
+        return DoctorCheck(name=label, status="ok", detail=t("doctor.detail_dlp_off"))
+    try:
+        exe = resolve_dlp_executable(cfg.dlp.executable)
+        policy = resolve_dlp_policy_file(cfg.dlp.policy_file)
+    except DlpError as exc:
+        return DoctorCheck(name=label, status="error", detail=str(exc))
+    return DoctorCheck(
+        name=label,
+        status="ok",
+        detail=t(
+            "doctor.detail_dlp_ok",
+            executable=exe,
+            policy=str(policy) if policy is not None else "default",
+        ),
+    )
+
+
 def run_doctor_checks(
     *,
     config_path: Path | None,
@@ -260,6 +281,7 @@ def run_doctor_checks(
     checks.append(config_check)
     if cfg is not None:
         checks.append(_check_provider(cfg, agent_override, which_fn))
+        checks.append(_check_dlp(cfg))
     checks.append(_check_adb(which_fn))
     checks.append(_check_history_db(db_override))
     checks.append(_check_recovery_dir(recovery_dir))

@@ -38,6 +38,9 @@ uv run wizard.py audit [OPTIONS]
 | `--allow-writes` | `False` | Allow device writes with `--skip-dump` after verifying `dump_meta.json` serial, age window, and live package fingerprints. |
 | `--exclude-category CAT` | `None` | Exclude an audit category (`users`, `packages`, `services`, `device_admins`, `special_access`, `privacy_settings`) before sending to AI (repeatable). |
 | `--redact FIELD` | `None` | Redact a setting or special-access field before sending to AI and across retry prompts (repeatable). |
+| `--dlp-mode MODE` | From `config.yml` (`off`) | Optional local prompt sanitization mode (`off` or `sanitize-required`) via `agent-dlp sanitize --stdin`. |
+| `--dlp-policy PATH` | From `config.yml` (`None`) | Path to a local `agent-dlp` policy TOML file (`--dlp-policy-file`). |
+| `--dlp-executable CMD` | From `config.yml` (`agent-dlp`) | Executable name in `PATH` or absolute path to `agent-dlp`. |
 | `--retries N` | `1` | Number of retry attempts if Pydantic/dump validation fails. |
 | `--dry-run` | `False` | Skip device modifications (still sends the previewed audit bundle to the selected AI agent unless cancelled). |
 | `--history` / `--no-history` | Opt-out (`False`) | Save (or skip saving) the validated pre-change snapshot to local SQLite history. `--dry-run` skips saving unless `--history` is passed; `--skip-dump` is not auto-saved. |

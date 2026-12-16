@@ -33,6 +33,16 @@ def _add_audit_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) 
         default=None,
         help=t("cli.redact_help"),
     )
+    p_audit.add_argument(
+        "--dlp-mode",
+        choices=["off", "sanitize-required"],
+        default=None,
+        help=t("cli.dlp_mode_help"),
+    )
+    p_audit.add_argument("--dlp-policy", type=Path, default=None, help=t("cli.dlp_policy_help"))
+    p_audit.add_argument(
+        "--dlp-executable", type=str, default=None, help=t("cli.dlp_executable_help")
+    )
     p_audit.add_argument("--retries", type=int, default=1, help=t("cli.retries_help"))
     p_audit.add_argument("--dry-run", action="store_true", help=t("cli.dry_run_audit_help"))
     p_audit.add_argument("--db", type=Path, default=None, help=t("cli.db_help"))
