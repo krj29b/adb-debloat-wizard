@@ -98,6 +98,7 @@ class AuditOptions:
     retries: int = 1
     excluded: tuple[str, ...] = ()
     redacted: tuple[str, ...] = ()
+    allow_writes: bool = False
 
 
 def select_provider(

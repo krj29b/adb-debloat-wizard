@@ -8,6 +8,7 @@
 | `src/adb_debloat_wizard/cli.py` | Thin CLI entrypoint and compatibility facade |
 | `src/adb_debloat_wizard/commands/` | Subcommand parsers and handlers (`parser.py`, `audit.py`, `actions.py`, `history.py`, `doctor.py`) |
 | `src/adb_debloat_wizard/tui/` | Lazily loaded Textual dashboard, navigation in `browser.py`, snapshot and diff tables in `history_view.py` |
+| `device_changes.py`, `tui/actions.py` | Reviewed batches, live scope checks, cancellation between journal entries, hardening and separate device confirmations |
 | `tui/recovery.py` | Offline journal browser, default-cancel confirmation and worker invoking `recovery.execute_rollback_record()` |
 | `tui/devices.py`, `tui/audit.py`, `tui/packages.py` | Read-only device picker and capture, provider consent and workers, per-profile package selection and grouped preview of the validated plan |
 | `src/adb_debloat_wizard/audit_workflow.py` | Shared source capture, frozen request preparation, DLP preflight, approved analysis, report export, optional live history and planning |

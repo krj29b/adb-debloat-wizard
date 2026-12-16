@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import sys
 from collections.abc import Sequence
+from dataclasses import replace
 from pathlib import Path
 
 from adb_debloat_wizard.adb import (
@@ -180,6 +181,9 @@ def _build_audit_deps() -> _audit.AuditDeps:
 def _launch_dashboard(args: argparse.Namespace) -> None:
     from adb_debloat_wizard.tui import run_dashboard
 
+    if args.harden:
+        run_dashboard(args.config, args.db, harden=True)
+        return
     if args.recovery is not None:
         run_dashboard(args.config, args.db, recovery=args.recovery)
         return
@@ -187,7 +191,7 @@ def _launch_dashboard(args: argparse.Namespace) -> None:
         run_dashboard(args.config, args.db)
         return
     cfg = _audit.load_audit_config(args.config)
-    options = _audit.audit_options(cfg, args)
+    options = replace(_audit.audit_options(cfg, args), allow_writes=args.allow_writes)
     if args.live:
         # The TUI is always a dry run. Only explicit opt-in can save a live snapshot.
         policy = HistoryPolicy(args.history is True, cfg.history.include_reasons, args.db)

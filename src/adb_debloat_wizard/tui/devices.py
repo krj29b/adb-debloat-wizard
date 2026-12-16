@@ -14,6 +14,7 @@ from adb_debloat_wizard import adb
 from adb_debloat_wizard.audit_workflow import AuditOptions, HistoryPolicy, Source, capture_device
 from adb_debloat_wizard.i18n import t
 from adb_debloat_wizard.progress import AuditCancelled, AuditControl, Progress
+from adb_debloat_wizard.tui.actions import Hardening
 from adb_debloat_wizard.tui.audit import AuditScreen
 
 
@@ -29,7 +30,7 @@ def _capture(binary: str, serial: str, control: AuditControl) -> Source:
 
 
 class DevicePicker(Screen[None]):
-    def __init__(self, options: AuditOptions, history: HistoryPolicy) -> None:
+    def __init__(self, options: AuditOptions | None, history: HistoryPolicy) -> None:
         super().__init__()
         self.options = options
         self.history = history
@@ -43,12 +44,13 @@ class DevicePicker(Screen[None]):
         self.operation = uuid4()
 
     def compose(self) -> ComposeResult:
-        yield Static(t("live.choose"), classes="heading")
-        yield Static(t("review.dry"), classes="heading")
+        yield Static(t("live.choose") if self.options else t("cli.harden_help"), classes="heading")
+        yield Static(t("review.dry") if self.options else t("changes.mode"), classes="heading")
         yield self.status
         yield self.table
         yield Static(
-            f"↵ {t('live.capture')}   R {t('tui.refresh')}   Esc {t('tui.back')}", classes="keys"
+            f"↵ {(t('live.capture') if self.options else t('tui.open'))}   R {t('tui.refresh')}   Esc {t('tui.back')}",
+            classes="keys",
         )
         self.call_later(self.prepare)
 
@@ -88,7 +90,7 @@ class DevicePicker(Screen[None]):
                 if self.active(token):
                     self.show_devices(binary, devices)
             else:
-                assert self.binary is not None
+                assert self.binary is not None and self.options is not None
                 source = await asyncio.to_thread(_capture, self.binary, serial, control)
                 control.checkpoint()
                 if self.active(token) and source.serial == serial:
@@ -140,7 +142,10 @@ class DevicePicker(Screen[None]):
         if event.row_key.value != f"{self.operation}:{event.cursor_row}":
             return
         if state == "device" and sum(target == serial for target, _ in self.devices) == 1:
-            self.start(serial)
+            if self.options is None:
+                self.app.push_screen(Hardening(serial), self.returned)
+            else:
+                self.start(serial)
         else:
             self.status.update(t("live.failed"))
 

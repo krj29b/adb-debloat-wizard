@@ -61,7 +61,7 @@ uv run wizard.py tui --live --history --db ./history.sqlite3
 
 `--live` opens a device picker. Choose an authorized serial with **↑** or **↓**, then press **Enter** to capture its state. Use **R** to refresh the list. Even a single device needs explicit selection. The wizard rechecks the serial before reading the device and creates a directory under `audits/` for the dump. A cancelled capture can leave partial files there.
 
-Textual audit previews run in dry-run mode. They can send approved data to the agent and save local files. Only a separately confirmed recovery can write to the device. Live audits save a SQLite snapshot only with explicit `--history`, even when `history.enabled` is set. A history failure leaves the exported reports and package preview available.
+Textual audits default to preview mode. They can send approved data to the agent and save local files. Device changes require separate confirmation. Live audits save a SQLite snapshot only with explicit `--history`, even when `history.enabled` is set. A history failure leaves the exported reports and package preview available.
 
 ```bash
 uv run wizard.py tui --skip-dump ./android_audit --exclude-category device_admins --redact private_dns_specifier
@@ -87,6 +87,22 @@ After validation, choose **Review packages**. The table shows each recommendatio
 | **Esc** | Return to the previous view. Leaving the package table clears its choices. Back out to the device picker to start a new capture with fresh consent. |
 
 Saved history remains a separate read-only view. A past snapshot cannot be used as an action plan.
+
+### Confirm device changes
+
+```bash
+uv run wizard.py tui --live --allow-writes
+uv run wizard.py tui --skip-dump ./android_audit --allow-writes
+uv run wizard.py tui --harden
+```
+
+With `--allow-writes`, press **C** to see all selected packages, then **A** to review the serial, profiles and requested operations. Approval to send audit data is separate from approval to change the device. Missing dump metadata keeps review in preview mode. Before execution, the wizard checks the reviewed metadata, serial, 24-hour age limit, local and live package fingerprints, and eligibility. If the scope changes, run a fresh audit.
+
+For `--harden`, select an authorized device, toggle settings with **Space**, then press **C** to review the actual keys and values. This path requires no provider. Settings with unreadable prior state are skipped.
+
+Every confirmation starts on **Cancel**. Use **Tab** to focus the requested action, then **Enter** to authorize it. Reversible uninstall fallback for failed disables and reboot each require fresh confirmation. The fallback can be blocked if earlier changes invalidate the capture.
+
+During execution, **Esc** requests a stop and **Q** requests a stop followed by exit. The current write finishes verification and journaling first. **B** opens the resulting recovery record for inspection. After exiting, use `tui --recovery` to inspect it. No interrupted batch resumes automatically.
 
 ---
 

@@ -56,9 +56,11 @@ uv run wizard.py audit --agent openai --model gpt-4.1-mini --lang pl
 
 To preview changes in Textual, run `uv run wizard.py tui --live` and choose a device, or use `uv run wizard.py tui --skip-dump ./android_audit` for an existing dump. Check the destination and data summary before choosing **Send for analysis**. **Cancel** has initial focus. Successful runs save JSON and Markdown under `audits/`. Use `--history` to save a live snapshot.
 
-Open **Review packages**, press **Space** to select eligible packages and **C** to review all selections by action and profile. Package review is preview-only.
+Open **Review packages**, press **Space** to select eligible packages and **C** to review all selections by action and profile. Package review defaults to preview mode. To apply changes, start the audit with `--allow-writes`, then press **A** from the grouped selection and review the target before confirming. Imported dumps require matching device and package fingerprints.
 
 ### 2. Apply reversible privacy hardening (no root)
+
+Run `uv run wizard.py tui --harden` to choose a device without using an AI provider. Press **Space** to select options and **C** to review the exact settings. Every confirmation starts on **Cancel**.
 
 Interactively toggle system-wide privacy settings (Quad9 Private DNS, disable background Wi-Fi/BLE scanning, hide sensitive lockscreen notifications, disable crash reporting) with prior values saved for rollback:
 

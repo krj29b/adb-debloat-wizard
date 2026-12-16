@@ -27,6 +27,7 @@
     "tests/test_operations_and_cli.py",
 ]
 "src/adb_debloat_wizard/planner.py" = [
+    "tests/test_tui_actions.py",
     "tests/test_tui_review.py",
     "tests/test_planner_and_privacy.py",
     "tests/test_operations_and_cli.py",
@@ -51,6 +52,7 @@
 ]
 "src/adb_debloat_wizard/commands/history.py" = ["tests/test_history_cli.py"]
 "src/adb_debloat_wizard/commands/parser.py" = [
+    "tests/test_tui_actions.py",
     "tests/test_tui_recovery.py",
     "tests/test_tui_review.py",
     "tests/test_audit_workflow.py",
@@ -61,11 +63,13 @@
     "tests/test_operations_and_cli.py",
 ]
 "src/adb_debloat_wizard/recovery.py" = [
+    "tests/test_tui_actions.py",
     "tests/test_tui_recovery.py",
     "tests/test_recovery.py",
     "tests/test_operations_and_cli.py",
 ]
-"src/adb_debloat_wizard/operations.py" = ["tests/test_operations_and_cli.py"]
+"src/adb_debloat_wizard/device_changes.py" = ["tests/test_tui_actions.py", "tests/test_operations_and_cli.py", "tests/test_recovery.py", "tests/test_planner_and_privacy.py"]
+"src/adb_debloat_wizard/operations.py" = ["tests/test_tui_actions.py", "tests/test_operations_and_cli.py"]
 "src/adb_debloat_wizard/presentation.py" = [
     "tests/test_tui_recovery.py",
     "tests/test_audit_workflow.py",
@@ -80,6 +84,7 @@
     "tests/test_wizard.py",
 ]
 "src/adb_debloat_wizard/locales/" = [
+    "tests/test_tui_actions.py",
     "tests/test_tui_recovery.py",
     "tests/test_tui_review.py",
     "tests/test_audit_workflow.py",
@@ -92,6 +97,7 @@
 ]
 "src/adb_debloat_wizard/prompt.md" = ["tests/test_wizard.py"]
 "src/adb_debloat_wizard/audit_workflow.py" = [
+    "tests/test_tui_actions.py",
     "tests/test_tui_review.py",
     "tests/test_audit_workflow.py",
     "tests/test_tui_audit.py",
@@ -107,7 +113,8 @@
 "tests/test_tui_audit.py" = ["tests/test_tui_audit.py"]
 "tests/test_tui_review.py" = ["tests/test_tui_review.py"]
 "tests/test_tui_recovery.py" = ["tests/test_tui_recovery.py"]
-"src/adb_debloat_wizard/tui/" = ["tests/test_tui_recovery.py", "tests/test_tui_review.py", "tests/test_tui_audit.py", "tests/test_tui_app.py", "tests/test_tui_history.py"]
+"tests/test_tui_actions.py" = ["tests/test_tui_actions.py"]
+"src/adb_debloat_wizard/tui/" = ["tests/test_tui_actions.py", "tests/test_tui_recovery.py", "tests/test_tui_review.py", "tests/test_tui_audit.py", "tests/test_tui_app.py", "tests/test_tui_history.py"]
 "tests/test_tui_history.py" = ["tests/test_tui_history.py"]
 "tests/test_tui_app.py" = ["tests/test_tui_app.py"]
 "src/adb_debloat_wizard/storage/" = [

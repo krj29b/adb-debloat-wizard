@@ -193,7 +193,11 @@ def test_tui_dispatch_with_filters(tmp_path: Path, monkeypatch: pytest.MonkeyPat
     assert isinstance(options.agent, ApiAgentConfig) and options.agent.model == "chosen"
     assert options.redacted == ("private_dns_specifier",)
     assert options.excluded == ("device_admins",)
+    assert not options.allow_writes
     args.append("--allow-writes")
+    cli.main()
+    assert received[-1][1].allow_writes
+    args.append("--harden")
     with pytest.raises(SystemExit) as exc:
         cli.main()
     assert exc.value.code == 2

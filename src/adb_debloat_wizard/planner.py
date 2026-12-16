@@ -240,6 +240,8 @@ def verify_imported_dump_for_writes(
     allow_writes: bool,
     max_age_hours: float = 24.0,
     required_profiles: Collection[str] | None = None,
+    *,
+    expected_meta: DumpMetadata | None = None,
 ) -> WriteGuardResult:
     """Ensure imported dumps stay read-only unless target identity and freshness match live device."""
     if not allow_writes:
@@ -253,6 +255,8 @@ def verify_imported_dump_for_writes(
     except (OSError, ValidationError):
         return WriteGuardResult(allowed=False, serial=None, reason="missing_metadata")
 
+    if expected_meta is not None and meta != expected_meta:
+        return WriteGuardResult(allowed=False, serial=None, reason="metadata_changed")
     if adb is None:
         return WriteGuardResult(allowed=False, serial=meta.device_serial, reason="device_mismatch")
 
