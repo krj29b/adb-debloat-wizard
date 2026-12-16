@@ -25,6 +25,7 @@ from adb_debloat_wizard.commands.actions import (
     select_packages_to_restrict,
 )
 from adb_debloat_wizard.commands.parser import parse_args
+from adb_debloat_wizard.dlp import DlpPreviewSummary
 from adb_debloat_wizard.history import build_audit_snapshot, compute_prompt_template_hash
 from adb_debloat_wizard.i18n import detect_initial_language, set_language
 from adb_debloat_wizard.models import (
@@ -68,6 +69,7 @@ def _confirm_provider_transmission(
     redact_fields: Sequence[str],
     *,
     frozen_bundle: FrozenAuditBundle | None = None,
+    dlp_preview: DlpPreviewSummary | None = None,
 ) -> bool:
     return _audit.confirm_provider_transmission(
         agent_name,
@@ -76,6 +78,7 @@ def _confirm_provider_transmission(
         exclude_categories,
         redact_fields,
         frozen_bundle=frozen_bundle,
+        dlp_preview=dlp_preview,
     )
 
 

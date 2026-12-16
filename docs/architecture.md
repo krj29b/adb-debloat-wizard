@@ -40,8 +40,10 @@ flowchart TD
     History --> Agent
 
     Agent --> Capture
+    Agent --> DLP["dlp.py (optional local agent-dlp sanitizer)"]
     Agent --> LLM["llm_api.py (OpenAI, Anthropic, Gemini)"]
     Agent --> Models["models.py (Pydantic v2 schemas)"]
+    DLP --> Models
     Capture --> Models
     LLM --> Models
 
@@ -73,7 +75,8 @@ flowchart TD
 | `src/adb_debloat_wizard/i18n.py` | `Translator` backed by `importlib.resources.files("adb_debloat_wizard")` with `en.yml` canonical fallback and CLI/config language detection. |
 | `src/adb_debloat_wizard/models.py` | Pydantic v2 schemas: `WrapperConfig`, `AuditReport`, `ProfilePackageInventory`, `DumpMetadata`, `RestoreCheckpoint`, discriminated-union `RollbackEntry`, and `RollbackRecord` (v2). |
 | `src/adb_debloat_wizard/capture.py` | Single-pass immutable `AuditCapture` loader (`load_audit_capture`) and sanitized provider bundle builder (`freeze_bundle`). |
-| `src/adb_debloat_wizard/agent.py` | Prompt assembly, provider summary, `--exclude-category` / `--redact` enforcement across retries, isolated `TemporaryDirectory` CLI execution, and Pydantic validation retry loop. |
+| `src/adb_debloat_wizard/agent.py` | Prompt assembly, provider summary, `--exclude-category` / `--redact` enforcement across retries, optional `dlp.py` sanitization per attempt, isolated `TemporaryDirectory` CLI execution, and Pydantic validation retry loop. |
+| `src/adb_debloat_wizard/dlp.py` | Opt-in local prompt sanitizer (`agent-dlp sanitize --stdin`), trusted executable/policy checks, minimal subprocess env, and schema/package contract verification. |
 | `src/adb_debloat_wizard/llm_api.py` | Direct `httpx` clients for `openai_compat`, `anthropic`, and `gemini`, env-var-only key resolution, and sanitized HTTP/network error reporting. |
 | `src/adb_debloat_wizard/policy.py` | Centralized `CRITICAL_PACKAGE_TOKENS` screening and uniform `evaluate_package_eligibility()` policy decisions. |
 | `src/adb_debloat_wizard/planner.py` | Per-profile package state resolution (`dump_package_state`), conflict filtering (`build_action_plan`), and `--skip-dump --allow-writes` guard (`verify_imported_dump_for_writes`). |
@@ -95,6 +98,7 @@ src/adb_debloat_wizard/
 ├── commands/       # Modular subcommands (parser, audit, actions, history, doctor)
 ├── config.py       # Config precedence (--config > per-user > bundled defaults)
 ├── diff.py         # Pure snapshot comparison (profiles, coverage, states, versions, findings)
+├── dlp.py          # Optional local agent-dlp prompt sanitizer & contract check
 ├── history.py      # Immutable audit snapshot models & dump-to-snapshot conversion
 ├── i18n.py         # importlib.resources YAML locale loader & --lang detection
 ├── llm_api.py      # Direct HTTP LLM API clients (OpenAI-compat, Anthropic, Gemini)

@@ -25,6 +25,7 @@ from adb_debloat_wizard.capture import (
     load_audit_capture,
     redact_bundle_content,
 )
+from adb_debloat_wizard.dlp import DlpError, sanitize_prompt_with_dlp
 from adb_debloat_wizard.i18n import console, get_translator, t
 from adb_debloat_wizard.llm_api import (
     DEFAULT_BASE_URLS,
@@ -32,7 +33,13 @@ from adb_debloat_wizard.llm_api import (
     TransientProviderError,
     call_llm_api,
 )
-from adb_debloat_wizard.models import AgentConfig, ApiAgentConfig, AuditReport, CliAgentConfig
+from adb_debloat_wizard.models import (
+    AgentConfig,
+    ApiAgentConfig,
+    AuditReport,
+    CliAgentConfig,
+    DlpConfig,
+)
 
 __all__ = [
     "AUDIT_CATEGORIES",
@@ -352,6 +359,33 @@ def run_agent_once(
     return _run_cli_agent_once(agent, prompt, audit_dir, audit_capture=audit_capture)
 
 
+def _prepare_attempt_prompt(
+    *,
+    attempt: int,
+    base_prompt: Path | None,
+    audit_dir: Path,
+    last_validation_error: str | None,
+    bundle: FrozenAuditBundle,
+    prompt_template_text: str,
+    dlp_config: DlpConfig | None,
+    initial_sanitized_prompt: str | None,
+) -> str:
+    if attempt == 1 and initial_sanitized_prompt is not None:
+        return initial_sanitized_prompt
+    prompt = build_prompt(
+        base_prompt,
+        audit_dir,
+        feedback_error=last_validation_error,
+        frozen_bundle=bundle,
+        prompt_template_text=prompt_template_text,
+    )
+    if dlp_config is not None and dlp_config.mode == "sanitize-required":
+        return sanitize_prompt_with_dlp(
+            prompt, dlp_config, bundle_text=bundle.rendered_bundle
+        ).prompt
+    return prompt
+
+
 def run_agent_with_retry(
     agent_name: str,
     agent_cfg: AgentConfig,
@@ -363,6 +397,8 @@ def run_agent_with_retry(
     *,
     frozen_bundle: FrozenAuditBundle | None = None,
     audit_capture: AuditCapture | None = None,
+    dlp_config: DlpConfig | None = None,
+    initial_sanitized_prompt: str | None = None,
 ) -> AuditReport:
     console.print(Panel.fit(t("step34.panel", agent=agent_name)))
     if frozen_bundle is not None:
@@ -382,20 +418,23 @@ def run_agent_with_retry(
 
     last_validation_error: str | None = None
     for attempt in range(1, retries + 2):
-        prompt = build_prompt(
-            base_prompt,
-            audit_dir,
-            feedback_error=last_validation_error,
-            frozen_bundle=bundle,
-            prompt_template_text=prompt_template_text,
-        )
         console.print(t("step34.running", agent=agent_name, attempt=attempt, total=retries + 1))
 
         try:
+            prompt = _prepare_attempt_prompt(
+                attempt=attempt,
+                base_prompt=base_prompt,
+                audit_dir=audit_dir,
+                last_validation_error=last_validation_error,
+                bundle=bundle,
+                prompt_template_text=prompt_template_text,
+                dlp_config=dlp_config,
+                initial_sanitized_prompt=initial_sanitized_prompt,
+            )
             report = run_agent_once(agent_cfg, prompt, audit_dir, audit_capture=audit_capture)
             console.print(t("step34.validated"))
             return report
-        except ProviderConfigError as exc:
+        except (ProviderConfigError, DlpError) as exc:
             console.print(f"[bold red]{exc}[/bold red]")
             sys.exit(1)
         except TransientProviderError as exc:
