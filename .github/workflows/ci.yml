@@ -72,12 +72,12 @@ jobs:
 
       - name: CLI smoke check
         run: |
-          uv run --frozen wizard.py --version
-          uv run --frozen wizard.py --help
-          uv run --frozen wizard.py --lang pl --help
-          uv run --frozen wizard.py audit --help
-          uv run --frozen wizard.py rollback --help
-          uv run --frozen wizard.py doctor
+          uv run wizard.py --version
+          uv run wizard.py --help
+          uv run wizard.py --lang pl --help
+          uv run wizard.py audit --help
+          uv run wizard.py rollback --help
+          uv run wizard.py doctor
 
       - name: Build and smoke-test both distributions
         shell: python

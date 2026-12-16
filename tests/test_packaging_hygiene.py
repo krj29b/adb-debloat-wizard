@@ -298,6 +298,7 @@ def test_ci_workflow_covers_python_matrix_compat_doctor_and_dep_audit() -> None:
     assert jobs["quality-gate"]["env"]["UV_PYTHON"] == "${{ matrix.python-version }}"
     assert "scripts/run_storage_compat.py" in ci_text
     assert "wizard.py doctor" in ci_text
+    assert "uv run --frozen wizard.py" not in ci_text
     assert "dependency-audit" in jobs
     assert "pip-audit" in ci_text
 
