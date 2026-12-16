@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
@@ -377,10 +377,12 @@ def print_rollback_panel(rollback_path: Path, record: RollbackRecord) -> None:
     )
 
 
-def _format_uncertain_dry_run(entry: RollbackEntry, profile_or_ns: str, pkg_or_key: str) -> str:
+def _format_uncertain_dry_run(
+    entry: RollbackEntry, profile_or_ns: str, pkg_or_key: str, translate: Callable[..., str]
+) -> str:
     detail = entry.error or entry.status
     if entry.restore_checkpoint is not None:
-        return t(
+        return translate(
             "rollback.dry_run_checkpoint",
             done=entry.restore_checkpoint.completed_steps,
             total=entry.restore_checkpoint.total_steps,
@@ -388,7 +390,7 @@ def _format_uncertain_dry_run(entry: RollbackEntry, profile_or_ns: str, pkg_or_k
             package=pkg_or_key,
             detail=detail,
         )
-    return t(
+    return translate(
         "rollback.dry_run_uncertain",
         profile=profile_or_ns,
         package=pkg_or_key,
@@ -396,10 +398,12 @@ def _format_uncertain_dry_run(entry: RollbackEntry, profile_or_ns: str, pkg_or_k
     )
 
 
-def _format_non_candidate_dry_run(entry: RollbackEntry) -> str | None:
+def _format_non_candidate_dry_run(
+    entry: RollbackEntry, translate: Callable[..., str] = t
+) -> str | None:
     profile_or_ns, pkg_or_key = _entry_label(entry)
     if entry.status in ("failed", "rolled_back"):
-        return t(
+        return translate(
             "rollback.dry_run_no_write",
             status=entry.status,
             profile=profile_or_ns,
@@ -408,18 +412,18 @@ def _format_non_candidate_dry_run(entry: RollbackEntry) -> str | None:
     if isinstance(entry, SettingRollbackEntry) and (
         entry.intended_value_unavailable or entry.intended_value is None
     ):
-        return t("rollback.dry_run_unavailable", profile=profile_or_ns, package=pkg_or_key)
+        return translate("rollback.dry_run_unavailable", profile=profile_or_ns, package=pkg_or_key)
     if entry.status == "pending":
-        return t("rollback.dry_run_pending", profile=profile_or_ns, package=pkg_or_key)
+        return translate("rollback.dry_run_pending", profile=profile_or_ns, package=pkg_or_key)
     if entry.status == "conflict":
-        return t(
+        return translate(
             "rollback.dry_run_conflict",
             profile=profile_or_ns,
             package=pkg_or_key,
             detail=entry.error or entry.status,
         )
     if entry.status == "uncertain":
-        return _format_uncertain_dry_run(entry, profile_or_ns, pkg_or_key)
+        return _format_uncertain_dry_run(entry, profile_or_ns, pkg_or_key, translate)
     return None
 
 
@@ -441,7 +445,7 @@ def print_rollback_dry_run(record: RollbackRecord) -> None:
         _print_rollback_dry_run_entry(record.device_serial, entry)
 
 
-def _format_rollback_outcome(outcome: RollbackOutcome) -> str:
+def format_rollback_outcome(outcome: RollbackOutcome, translate: Callable[..., str] = t) -> str:
     profile_or_ns, pkg_or_key = _entry_label(outcome.entry)
     key_map = {
         "restored": ("rollback.restored", "output"),
@@ -451,7 +455,7 @@ def _format_rollback_outcome(outcome: RollbackOutcome) -> str:
         "failed": ("rollback.error", "error"),
     }
     msg_key, detail_arg = key_map[outcome.outcome]
-    return t(
+    return translate(
         msg_key,
         profile=profile_or_ns,
         package=pkg_or_key,
@@ -459,21 +463,43 @@ def _format_rollback_outcome(outcome: RollbackOutcome) -> str:
     )
 
 
+def rollback_message(key: str, **values: object) -> str:
+    """Strip markup from the template before interpolating untrusted journal values."""
+    return Text.from_markup(t(key), emoji=False).plain.format(**values)
+
+
+def rollback_preview(record: RollbackRecord) -> str:
+    lines = [rollback_message("rollback.dry_run_notice")]
+    for entry in reversed(record.entries):
+        label = _format_non_candidate_dry_run(entry, rollback_message)
+        if label is not None:
+            lines.append(label)
+            continue
+        profile, package = _entry_label(entry)
+        lines.append(
+            rollback_message("rollback.dry_run_conditional", profile=profile, package=package)
+        )
+        lines.extend("    " + " ".join(cmd) for cmd in build_rollback_adb_commands(entry))
+    return "\n".join(lines)
+
+
 def print_rollback_outcomes(summary: RollbackSummary) -> None:
     for outcome in summary.outcomes:
-        console.print(_format_rollback_outcome(outcome))
-    console.print(
-        t(
-            "rollback.summary",
-            restored=summary.restored,
-            skipped_unapplied=summary.skipped_unapplied,
-            conflicts=summary.skipped_conflict,
-            uncertain=summary.skipped_uncertain,
-            failed=summary.failed,
-        )
-    )
+        console.print(format_rollback_outcome(outcome))
+    console.print(rollback_summary(summary))
     if not summary.is_complete:
         console.print(t("rollback.incomplete_exit", code=summary.exit_code))
+
+
+def rollback_summary(summary: RollbackSummary) -> str:
+    return t(
+        "rollback.summary",
+        restored=summary.restored,
+        skipped_unapplied=summary.skipped_unapplied,
+        conflicts=summary.skipped_conflict,
+        uncertain=summary.skipped_uncertain,
+        failed=summary.failed,
+    )
 
 
 def _maybe_warn_missing_key(missing_key_path: Path | None) -> None:

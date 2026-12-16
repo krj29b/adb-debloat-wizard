@@ -148,7 +148,7 @@ Screen.narrow #preview {
     padding: 0 1;
 }
 
-AuditScreen {
+AuditScreen, RollbackScreen {
     padding: 1 2;
 }
 
@@ -181,7 +181,7 @@ AuditScreen {
     border: tall #78ebcc;
 }
 
-DevicePicker, PackageReview {
+DevicePicker, PackageReview, JournalBrowser {
     padding: 1 1 0 1;
 }
 

@@ -56,7 +56,7 @@ uv run wizard.py audit --agent openai --model gpt-4.1-mini --lang pl
 
 To preview changes in Textual, run `uv run wizard.py tui --live` and choose a device, or use `uv run wizard.py tui --skip-dump ./android_audit` for an existing dump. Check the destination and data summary before choosing **Send for analysis**. **Cancel** has initial focus. Successful runs save JSON and Markdown under `audits/`. Use `--history` to save a live snapshot.
 
-Open **Review packages**, press **Space** to select eligible packages and **C** to review all selections by action and profile. Textual never applies changes to the device.
+Open **Review packages**, press **Space** to select eligible packages and **C** to review all selections by action and profile. Package review is preview-only.
 
 ### 2. Apply reversible privacy hardening (no root)
 
@@ -71,6 +71,8 @@ uv run wizard.py harden
 ```
 
 ### 3. Undo changes safely (`rollback`)
+
+In Textual, press **B** on the dashboard or run `uv run wizard.py tui --recovery`. Select a journal to preview its target and entries offline. **Cancel** has initial focus. Choosing **Restore on device** can change the recorded device after live checks.
 
 Restore previously disabled or uninstalled packages, AppOps/standby restrictions, or system settings from `audits/recovery/`, with live drift checks so later manual edits on your phone are never overwritten:
 

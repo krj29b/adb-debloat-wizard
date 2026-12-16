@@ -198,6 +198,9 @@ def parse_args() -> argparse.Namespace:
     tui.add_argument("--lang", default=argparse.SUPPRESS, help=t("cli.lang_help"))
     tui.add_argument("--config", type=Path, help=t("cli.config_help"))
     source = tui.add_mutually_exclusive_group()
+    source.add_argument(
+        "--recovery", nargs="?", const=True, type=Path, metavar="FILE", help=t("restore.help")
+    )
     source.add_argument("--live", action="store_true", help=t("live.help"))
     source.add_argument("--skip-dump", type=Path, help=t("cli.skip_dump_help"))
     _add_analysis_options(tui)

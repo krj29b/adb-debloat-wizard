@@ -13,6 +13,7 @@ def run_dashboard(
     db: Path | None,
     *,
     audit: tuple[Path, AuditOptions] | None = None,
+    recovery: Path | bool = False,
     live: tuple[AuditOptions, HistoryPolicy] | None = None,
 ) -> None:
     if not (sys.stdin.isatty() and sys.stdout.isatty()):
@@ -21,4 +22,4 @@ def run_dashboard(
 
     from adb_debloat_wizard.tui.app import Dashboard
 
-    Dashboard(config, db, audit=audit, live=live).run()
+    Dashboard(config, db, audit=audit, live=live, recovery=recovery).run()

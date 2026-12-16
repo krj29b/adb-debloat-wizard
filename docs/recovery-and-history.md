@@ -23,6 +23,10 @@ Every write workflow (`audit` disable/uninstall/restrict and `harden`) persists 
 
 ---
 
+### Textual recovery
+
+Use `tui --recovery [FILE]` to inspect a journal offline or press **B** on the dashboard. The preview uses the same full-record validation and legacy migration as CLI rollback. Confirmation authorizes the existing rollback workflow for that file and serial. On interruption, inspect the journal again before deciding whether to retry. The CLI fallback is `rollback [FILE] --dry-run` for preview and `rollback [FILE]` for confirmed recovery.
+
 ## Local SQLite History (Opt-In)
 
 Local history lets you inspect past snapshots and compare package/state changes across Android profiles (`u0`, `u10`, etc.) offline.
