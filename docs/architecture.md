@@ -21,9 +21,12 @@ flowchart TD
     Launcher["wizard.py (PEP 723 launcher)"] --> CLI["cli.py (facade & routing)"]
     EntryScript["adb-debloat-wizard (console script)"] --> CLI
 
-    CLI --> Commands["commands/ (parser, audit, actions, history, doctor)"]
+    CLI --> Commands["commands/ (parser, audit, actions, history, doctor, devices, progress)"]
+    CLI --> TUI["tui/ (Textual dashboard, browser, history_view, audit)"]
     Commands --> Pres["presentation.py (Rich tables & Markdown)"]
     Commands --> I18n["i18n.py (importlib.resources YAML)"]
+    Commands --> Workflow["audit_workflow.py (shared audit pipeline)"]
+    Commands --> Progress["progress.py (progress & cancellation events)"]
     Commands --> Capture["capture.py (immutable AuditCapture & bundle)"]
     Commands --> Agent["agent.py (isolation & retry)"]
     Commands --> Planner["planner.py (planning & write guards)"]
@@ -32,7 +35,17 @@ flowchart TD
     Commands --> ADB["adb.py (bounded ADB & state readers)"]
     Commands --> History["history.py (immutable snapshots)"]
     Commands --> Diff["diff.py (pure snapshot diff)"]
-    Commands --> Storage["storage/ (SQLite history, identity, migrations)"]
+    Commands --> Storage["storage/ (SQLite history, identity, migrations, browse)"]
+
+    TUI --> Workflow
+    TUI --> Progress
+    TUI --> Storage
+    TUI --> Diff
+    Workflow --> Capture
+    Workflow --> Agent
+    Workflow --> DLP["dlp.py (local sanitizer & verified HTTPS proxy)"]
+    Workflow --> Planner
+    Workflow --> History
 
     Storage --> History
     Diff --> History
@@ -40,10 +53,12 @@ flowchart TD
     History --> Agent
 
     Agent --> Capture
-    Agent --> DLP["dlp.py (optional local agent-dlp sanitizer)"]
+    Agent --> DLP
     Agent --> LLM["llm_api.py (OpenAI, Anthropic, Gemini)"]
+    Agent --> Progress
     Agent --> Models["models.py (Pydantic v2 schemas)"]
     DLP --> Models
+    LLM --> DLP
     Capture --> Models
     LLM --> Models
 
@@ -70,48 +85,55 @@ flowchart TD
 | :--- | :--- |
 | `wizard.py` | Thin PEP 723 standalone launcher; prepends `src/` to `sys.path` and calls `adb_debloat_wizard.cli:main`. |
 | `src/adb_debloat_wizard/cli.py` | Thin CLI entrypoint and compatibility facade delegating subcommands to `commands/` with early `--lang` detection. |
-| `src/adb_debloat_wizard/commands/` | Modular subcommand definitions and handlers (`parser.py`, `audit.py`, `actions.py`, `history.py`, `doctor.py`). |
+| `src/adb_debloat_wizard/commands/` | Modular subcommand definitions and handlers (`parser.py`, `audit.py`, `actions.py`, `history.py`, `doctor.py`, `devices.py`, `progress.py`). |
+| `src/adb_debloat_wizard/tui/` | Lazily loaded Textual interface (`app.py`, `app.tcss`, `dashboard.py`, `browser.py`, `history_view.py`, `audit.py`) for offline history inspection, snapshot comparison, and imported-audit consent/analysis. |
+| `src/adb_debloat_wizard/audit_workflow.py` | Shared audit pipeline stages (capture loading, frozen request preparation, DLP preflight, approved analysis, artifact export, optional live history saving, and action planning) shared by CLI and TUI. |
+| `src/adb_debloat_wizard/progress.py` | Metadata-only progress events and thread-safe cancellation tokens used across CLI and Textual workers. |
 | `src/adb_debloat_wizard/presentation.py` | Rich terminal panels/tables, provider/bundle previews, `doctor` diagnostics, workflow result summaries, offline `rollback --dry-run` rendering, and `audit_result.md` export. |
 | `src/adb_debloat_wizard/i18n.py` | `Translator` backed by `importlib.resources.files("adb_debloat_wizard")` with `en.yml` canonical fallback and CLI/config language detection. |
-| `src/adb_debloat_wizard/models.py` | Pydantic v2 schemas: `WrapperConfig`, `AuditReport`, `ProfilePackageInventory`, `DumpMetadata`, `RestoreCheckpoint`, discriminated-union `RollbackEntry`, and `RollbackRecord` (v2). |
+| `src/adb_debloat_wizard/models.py` | Pydantic v2 schemas: `WrapperConfig`, `DlpConfig`, `AuditReport`, `ProfilePackageInventory`, `DumpMetadata`, `RestoreCheckpoint`, discriminated-union `RollbackEntry`, and `RollbackRecord` (v2). |
 | `src/adb_debloat_wizard/capture.py` | Single-pass immutable `AuditCapture` loader (`load_audit_capture`) and sanitized provider bundle builder (`freeze_bundle`). |
-| `src/adb_debloat_wizard/agent.py` | Prompt assembly, provider summary, `--exclude-category` / `--redact` enforcement across retries, optional `dlp.py` sanitization per attempt, isolated `TemporaryDirectory` CLI execution, and Pydantic validation retry loop. |
-| `src/adb_debloat_wizard/dlp.py` | Opt-in local prompt sanitizer (`agent-dlp sanitize --stdin`), trusted executable/policy checks, minimal subprocess env, and schema/package contract verification. |
-| `src/adb_debloat_wizard/llm_api.py` | Direct `httpx` clients for `openai_compat`, `anthropic`, and `gemini`, env-var-only key resolution, and sanitized HTTP/network error reporting. |
+| `src/adb_debloat_wizard/agent.py` | Prompt assembly, provider summary, `--exclude-category` / `--redact` enforcement across retries, optional `dlp.py` sanitization/proxy enforcement per attempt, isolated `TemporaryDirectory` CLI execution, and Pydantic validation retry loop. |
+| `src/adb_debloat_wizard/dlp.py` | Opt-in Agent DLP integration: local prompt sanitization (`agent-dlp sanitize --stdin`), verified HTTPS proxy readiness (`agent-dlp status --json`, loopback URL, CA SSL context, TCP reachability, verified provider routes), and schema/package contract checks. |
+| `src/adb_debloat_wizard/llm_api.py` | Direct `httpx` clients for `openai_compat`, `anthropic`, and `gemini`, explicit proxy/CA transport (`trust_env=False`, zero direct fallback in `proxy-required`), env-var-only key resolution, and sanitized HTTP/network error reporting. |
 | `src/adb_debloat_wizard/policy.py` | Centralized `CRITICAL_PACKAGE_TOKENS` screening and uniform `evaluate_package_eligibility()` policy decisions. |
 | `src/adb_debloat_wizard/planner.py` | Per-profile package state resolution (`dump_package_state`), conflict filtering (`build_action_plan`), and `--skip-dump --allow-writes` guard (`verify_imported_dump_for_writes`). |
 | `src/adb_debloat_wizard/operations.py` | Prompt-free execution workflows: `apply_disable_packages`, `filter_reversible_uninstalls`, `apply_uninstall_fallback`, `apply_restrict_packages`, and `apply_hardening_options`. |
 | `src/adb_debloat_wizard/recovery.py` | Exclusive transaction creation (`audits/recovery/`), `RecoveryJournal`, legacy v1 migration & `.v1.bak` backup, forward/rollback live reconciliation, and checkpointed multi-step restoration. |
 | `src/adb_debloat_wizard/history.py` | Pure immutable snapshot models (`AuditSnapshot`, `StoredAuditSnapshot`, `DeviceSummary`, `AuditSummary`), strict UTC/profile normalization, and `build_audit_snapshot()`. |
 | `src/adb_debloat_wizard/diff.py` | Pure snapshot comparison (`diff_snapshots`) distinguishing complete vs. partial coverage and unavailable profiles without SQLite or ADB calls. |
-| `src/adb_debloat_wizard/storage/` | Per-user SQLite history (`database.py`, `migrations.py`, `identity.py`, `history.py`) with WAL/fallback, verified backups, HMAC-SHA-256 device matching, and bounded transactions. |
+| `src/adb_debloat_wizard/storage/` | Per-user SQLite history (`database.py`, `migrations.py`, `identity.py`, `history.py`, `browse.py`) with WAL/fallback, read-only browsing, verified backups, HMAC-SHA-256 device matching, and bounded transactions. |
 | `src/adb_debloat_wizard/adb.py` | Deferred `find_adb()`, timeout-bounded `run_adb_result()`/`run_adb()`, strict `require_adb_device()`, tri-state `ReadState[T]` readers, read-only `dump_android_state()`, `HARDENING_OPTIONS`, and explicit rollback command dispatch. |
 | `scripts/quality_gate.py` | Local/CI quality runner executing static checks concurrently before the offline `pytest` suite. |
 
 ```text
 src/adb_debloat_wizard/
-├── __init__.py     # Package metadata
-├── adb.py          # Bounded-timeout ADB runner, strict state readers & read-only dump
-├── agent.py        # Filtered CLI runner, provider preview, redaction & retry loop
-├── capture.py      # Single-pass immutable AuditCapture & sanitized provider bundle builder
-├── cli.py          # Thin CLI entrypoint & compatibility facade
-├── commands/       # Modular subcommands (parser, audit, actions, history, doctor)
-├── config.py       # Config precedence (--config > per-user > bundled defaults)
-├── diff.py         # Pure snapshot comparison (profiles, coverage, states, versions, findings)
-├── dlp.py          # Optional local agent-dlp prompt sanitizer & contract check
-├── history.py      # Immutable audit snapshot models & dump-to-snapshot conversion
-├── i18n.py         # importlib.resources YAML locale loader & --lang detection
-├── llm_api.py      # Direct HTTP LLM API clients (OpenAI-compat, Anthropic, Gemini)
-├── locales/        # Packaged translation catalogs (en, pl, de, fr, it, es)
-├── models.py       # Pydantic v2 models, discriminated-union rollback & dump verification
-├── operations.py   # Prompt-free device operation workflows backed by RecoveryJournal
-├── planner.py      # Deterministic conflict checks, planning & imported dump guards
-├── policy.py       # Centralized critical-package & eligibility policy decisions
-├── presentation.py # Rich terminal tables, previews, workflow output & Markdown rendering
-├── prompt.md       # Bundled default audit prompt
-├── recovery.py     # Atomic pre-write recovery journal, migration & reconciliation
-└── storage/        # Local SQLite history engine (database, migrations, identity, history)
-wizard.py           # Standalone PEP 723 launcher (delegates to adb_debloat_wizard.cli)
+├── __init__.py       # Package metadata
+├── adb.py            # Bounded-timeout ADB runner, strict state readers & read-only dump
+├── agent.py          # Filtered CLI runner, provider preview, redaction & retry loop
+├── audit_workflow.py # Shared audit pipeline stages (CLI + TUI)
+├── capture.py        # Single-pass immutable AuditCapture & sanitized provider bundle builder
+├── cli.py            # Thin CLI entrypoint & compatibility facade
+├── commands/         # Modular subcommands (parser, audit, actions, history, doctor, devices, progress)
+├── config.py         # Config precedence (--config > per-user > bundled defaults)
+├── config.yml        # Packaged default agent, language, and DLP settings
+├── diff.py           # Pure snapshot comparison (profiles, coverage, states, versions, findings)
+├── dlp.py            # Optional Agent DLP local sanitizer & verified HTTPS proxy guards
+├── history.py        # Immutable audit snapshot models & dump-to-snapshot conversion
+├── i18n.py           # importlib.resources YAML locale loader & --lang detection
+├── llm_api.py        # Direct HTTP LLM API clients (OpenAI-compat, Anthropic, Gemini)
+├── locales/          # Packaged translation catalogs (en, pl, de, fr, it, es)
+├── models.py         # Pydantic v2 models, discriminated-union rollback & dump verification
+├── operations.py     # Prompt-free device operation workflows backed by RecoveryJournal
+├── planner.py        # Deterministic conflict checks, planning & imported dump guards
+├── policy.py         # Centralized critical-package & eligibility policy decisions
+├── presentation.py   # Rich terminal tables, previews, workflow output & Markdown rendering
+├── progress.py       # Metadata-only progress events & cancellation tokens
+├── prompt.md         # Bundled default audit prompt
+├── recovery.py       # Atomic pre-write recovery journal, migration & reconciliation
+├── storage/          # Local SQLite history engine (database, migrations, identity, history, browse)
+└── tui/              # Lazily loaded Textual TUI (app, app.tcss, dashboard, browser, history_view, audit)
+wizard.py             # Standalone PEP 723 launcher (delegates to adb_debloat_wizard.cli)
 ```
 
 For user-facing CLI flags, agent configuration, and recovery/history guides, see [cli-reference.md](cli-reference.md), [configuration.md](configuration.md), and [recovery-and-history.md](recovery-and-history.md).
@@ -224,11 +246,12 @@ stateDiagram-v2
   - Unreadable or missing historical `intended_value` -> mark `uncertain` (`0` writes, `skipped_uncertain`).
 - **Checkpointed Multi-Step Resumption**: For multi-step restores (`UninstallUserRollbackEntry` with `total_steps > 1`), `_execute_restore_steps()` persists `RestoreCheckpoint(total_steps, completed_steps, in_progress_step)` before and after each step. On retry, `_resolve_checkpointed_restore()` verifies live state against the saved checkpoint and resumes only the remaining step—or marks `conflict` with zero writes if the device changed externally during the gap.
 
-### 4.4 AI Execution, Isolation & Privacy (`agent.py`, `llm_api.py`)
+### 4.4 AI Execution, Isolation, Privacy & DLP (`agent.py`, `llm_api.py`, `dlp.py`)
 
 - **CLI Agent Sandbox**: `_run_cli_agent_once()` runs inside an isolated `tempfile.TemporaryDirectory()` (`cwd=tmp_path`) so agents cannot read unrelated repo files or write stray artifacts. `build_agent_env()` forwards only `BASE_SAFE_ENV_VARS` plus explicit per-agent `pass_env` and `env` overrides.
 - **Windows Safety**: Prompt files are written UTF-8 without BOM (`encoding="utf-8"`), and `config.yml` defaults prefer `input_mode: stdin` or `file` to avoid Windows' ~32 KB command-line length limit.
 - **Direct HTTP APIs (`llm_api.py`)**: `call_llm_api()` resolves the token at call time from `os.environ[agent.api_key_env]`, dispatches to OpenAI-compatible (`/chat/completions`), Anthropic (`/v1/messages`), or Gemini (`:generateContent` with `x-goog-api-key` header), and passes errors through `_sanitize_error_text()` so API keys are replaced with `[REDACTED]`.
+- **Optional Agent DLP (`dlp.py`)**: Supports `sanitize-required` (`agent-dlp sanitize --stdin` on every prompt and validation-retry payload, fail-closed with contract verification) and `proxy-required` (rejects CLI agents/unverified routes, checks `agent-dlp status --json` mode/protection/components and loopback TCP reachability, binds `httpx.Client` explicitly with `proxy=...`, `verify=<CA SSLContext>`, `trust_env=False`, zero direct fallback on `ProxyError`/`ConnectError`, and optional defense-in-depth local sanitization).
 
 ### 4.5 Localization & Packaging (`i18n.py`, `pyproject.toml`)
 
@@ -275,6 +298,6 @@ audits/
 5. `unref` (dead code check)
 6. Locale parity & git hygiene (`100%` key and `{placeholder}` parity across all `locales/*.yml`, every `t("...")` key and kwarg set in `src/` verified against `en.yml`, zero sensitive artifacts tracked in Git)
 
-`.github/workflows/ci.yml` executes `scripts/quality_gate.py` on `[ubuntu-latest, windows-latest]`, runs CLI `--help` smoke checks, and builds/installs a wheel inside an isolated temporary venv to verify packaged locales work outside the source checkout.
+`.github/workflows/ci.yml` runs a `[ubuntu-latest, windows-latest]` × Python `["3.12", "3.13"]` matrix executing `uv lock --check`, `scripts/quality_gate.py`, `scripts/run_storage_compat.py`, CLI smoke checks (`--version`, `--help`, `--lang pl --help`, `audit --help`, `rollback --help`, `doctor`), and wheel + sdist build verification (`twine check --strict`, `scripts/check_release.py --allow-unreleased`, and `scripts/smoke_distribution.py`). A separate `dependency-audit` job exports runtime dependencies and runs `pip-audit --strict --disable-pip --require-hashes`.
 
 For contributor rules and verified pitfalls, see [AGENTS.md](../AGENTS.md) and [DEAD_ENDS.md](../DEAD_ENDS.md).

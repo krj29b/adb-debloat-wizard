@@ -8,21 +8,27 @@ Interactive Android ADB privacy/bloatware audit and debloat wizard packaged unde
 
 ### Key Modules & Files
 - `wizard.py` — Thin PEP 723 launcher adding `src/` to `sys.path` and delegating to `adb_debloat_wizard.cli:main`.
-- `src/adb_debloat_wizard/cli.py` — Interactive CLI routing (`audit`, `harden`, `rollback`), prompt orchestration, and exit-code propagation.
+- `src/adb_debloat_wizard/cli.py` — Thin CLI entrypoint and compatibility facade delegating subcommands to `commands/` and `tui/`.
+- `src/adb_debloat_wizard/commands/` — Subcommand parsers and handlers (`parser.py`, `audit.py`, `actions.py`, `history.py`, `doctor.py`, `devices.py`, `progress.py`).
+- `src/adb_debloat_wizard/tui/` — Lazily loaded Textual dashboard (`app.py`, `app.tcss`, `dashboard.py`, `browser.py`, `history_view.py`, `audit.py`).
+- `src/adb_debloat_wizard/audit_workflow.py` — Shared audit stages (capture loading, frozen request prep, DLP preflight, approved analysis, export, optional history saving, action planning) used by CLI and TUI.
+- `src/adb_debloat_wizard/capture.py` & `src/adb_debloat_wizard/policy.py` — Single-pass immutable `AuditCapture`/bundle builder and centralized package eligibility policy.
+- `src/adb_debloat_wizard/dlp.py` & `src/adb_debloat_wizard/progress.py` — Opt-in Agent DLP (`sanitize-required` / `proxy-required`) guards and metadata-only progress/cancellation tokens.
 - `src/adb_debloat_wizard/operations.py` — Prompt-free device operation workflows (`apply_disable_packages`, `apply_uninstall_fallback`, `apply_restrict_packages`, `apply_hardening_options`) backed by `RecoveryJournal`.
 - `src/adb_debloat_wizard/presentation.py` — Rich terminal tables, previews, workflow result formatting, and Markdown report rendering.
 - `src/adb_debloat_wizard/adb.py` — Bounded-timeout ADB runner, strict target-device checks, tri-state setting/AppOps/standby/package/override readers, read-only state dump, `dump_meta.json` fingerprinting, and explicit rollback command dispatch.
 - `src/adb_debloat_wizard/planner.py` — Deterministic eligibility checks, per-profile package state preservation, conflict detection, and imported-dump freshness/target write guards.
 - `src/adb_debloat_wizard/recovery.py` — Atomic exclusive transaction creation (`audits/recovery/`), pre-write journaling, live-state reconciliation, strict v2 validation, and validated legacy v1 migration.
+- `src/adb_debloat_wizard/history.py`, `src/adb_debloat_wizard/diff.py`, & `src/adb_debloat_wizard/storage/` — Immutable audit snapshots, coverage-aware diffs, and per-user SQLite history with HMAC device identity and schema migrations.
 - `src/adb_debloat_wizard/agent.py` — Filtered CLI subprocess environment, provider/bundle preview, redaction across retries, and Pydantic validation retry loop.
-- `src/adb_debloat_wizard/llm_api.py` — Direct HTTP LLM API clients (`openai_compat`, `anthropic`, `gemini`).
+- `src/adb_debloat_wizard/llm_api.py` — Direct HTTP LLM API clients (`openai_compat`, `anthropic`, `gemini`) with explicit DLP proxy/CA binding.
 - `src/adb_debloat_wizard/models.py` — Pydantic v2 models, discriminated-union rollback schemas, and anti-hallucination dump verification.
 - `src/adb_debloat_wizard/i18n.py` — `importlib.resources`-backed YAML locale loader and `--lang` detection.
 - `src/adb_debloat_wizard/prompt.md` — Bundled default audit instructions.
 - `src/adb_debloat_wizard/locales/*.yml` — Packaged translation catalogs (`en.yml`, `pl.yml`, `de.yml`, `fr.yml`, `it.yml`, `es.yml`). `en.yml` is the canonical fallback.
 - `src/adb_debloat_wizard/config.py` — Config precedence (`--config` > per-user OS config > bundled defaults), ignoring unrequested CWD `config.yml`.
 - `src/adb_debloat_wizard/config.yml` — Packaged default `language`, `active_agent`, and CLI/API agent definitions (`pass_env` allowlists for CLI agents).
-- `scripts/quality_gate.py`, `scripts/inspect_archives.py`, `scripts/check_release.py`, `scripts/release_manifest.py`, `scripts/smoke_distribution.py` — Quality gate, archive privacy scanner, release metadata checker, manifest/checksum generator, and clean-venv distribution smoke runner.
+- `scripts/quality_gate.py`, `scripts/run_storage_compat.py`, `scripts/inspect_archives.py`, `scripts/check_release.py`, `scripts/release_manifest.py`, `scripts/smoke_distribution.py` — Quality gate, SQLite/recovery compatibility runner, archive privacy scanner, release metadata checker, manifest/checksum generator, and clean-venv distribution smoke runner.
 - `scripts/repo_map.py`, `scripts/select_tests.py`, `scripts/tests-impact.toml` — Static symbol locator and change-aware targeted test planner.
 - `DEAD_ENDS.md` — Curated log of failed approaches, audited pitfalls, and platform dead ends to avoid repeating.
 
@@ -32,6 +38,10 @@ Interactive Android ADB privacy/bloatware audit and debloat wizard packaged unde
 - Use `.agents/skills/targeted-testing/SKILL.md` and [docs/development/test-impact-map.md](docs/development/test-impact-map.md) (`uv run python scripts/select_tests.py`) for local iteration; run `uv run python scripts/quality_gate.py` before commit.
 - Follow `.agents/skills/context-efficient-coding/SKILL.md` to minimize context usage.
 - Check [DEAD_ENDS.md](DEAD_ENDS.md) before attempting non-obvious workarounds, and log any abandoned approach there.
+
+## Commit Messages and PR Titles
+
+Use Conventional Commits for commit messages and pull request titles. Write `type: description` or include a scope when it adds context, as in `feat(tui): add package review`.
 
 ## Running & Verifying Changes
 

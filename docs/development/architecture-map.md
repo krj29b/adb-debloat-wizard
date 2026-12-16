@@ -6,7 +6,7 @@
 |---|---|
 | `wizard.py` | Standalone PEP 723 CLI launcher |
 | `src/adb_debloat_wizard/cli.py` | Thin CLI entrypoint and compatibility facade |
-| `src/adb_debloat_wizard/commands/` | Subcommand parsers and handlers (`parser.py`, `audit.py`, `actions.py`, `history.py`, `doctor.py`) |
+| `src/adb_debloat_wizard/commands/` | Subcommand parsers and handlers (`parser.py`, `audit.py`, `actions.py`, `history.py`, `doctor.py`, `devices.py`, `progress.py`) |
 | `src/adb_debloat_wizard/tui/` | Lazily loaded Textual dashboard, navigation in `browser.py`, snapshot and diff tables in `history_view.py`, imported audit consent and workers in `audit.py` |
 | `src/adb_debloat_wizard/audit_workflow.py` | Shared source capture, frozen request preparation, DLP preflight, approved analysis, report export, optional live history and planning |
 | `src/adb_debloat_wizard/progress.py`, `commands/progress.py`, `commands/devices.py` | Metadata-only progress events and cancellation checkpoints, CLI rendering and device picker |
@@ -22,10 +22,10 @@
 | `src/adb_debloat_wizard/diff.py` | Pure coverage-aware snapshot diffing |
 | `src/adb_debloat_wizard/storage/` | Per-user SQLite history, schema migrations, and HMAC device identity |
 | `src/adb_debloat_wizard/agent.py`, `src/adb_debloat_wizard/llm_api.py` | Isolated CLI/API LLM orchestration and retry loop |
-| `src/adb_debloat_wizard/dlp.py` | Opt-in local `agent-dlp sanitize --stdin` prompt sanitizer and contract verification |
+| `src/adb_debloat_wizard/dlp.py` | Opt-in Agent DLP local prompt sanitizer (`sanitize-required`) and verified HTTPS proxy transport guards (`proxy-required`) |
 | `src/adb_debloat_wizard/models.py` | Pydantic v2 schemas and dump verification |
 | `src/adb_debloat_wizard/i18n.py`, `src/adb_debloat_wizard/locales/`, `src/adb_debloat_wizard/prompt.md` | Packaged YAML translations and bundled audit prompt |
-| `config.yml`, `andro-dump.sh` | Agent/language config and standalone shell dumper |
+| `src/adb_debloat_wizard/config.yml`, `andro-dump.sh` | Packaged default agent/language/DLP config and standalone shell dumper |
 | `tests/` | Offline pytest suite (unit, recovery, CLI, tooling) |
 | `scripts/repo_map.py`, `scripts/select_tests.py`, `scripts/tests-impact.toml` | Symbol locations and change-aware test planning |
 | `scripts/quality_gate.py` | Full local/CI static, hygiene, and pytest gate |
