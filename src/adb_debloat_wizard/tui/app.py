@@ -7,10 +7,12 @@ from rich.text import Text
 from textual import work
 from textual.app import App, ComposeResult
 from textual.containers import Horizontal, Vertical
+from textual.widget import Widget
 from textual.widgets import DataTable, Footer, Static
+from textual.widgets.data_table import ColumnKey
 
 from adb_debloat_wizard.audit_workflow import AuditOptions, HistoryPolicy, Source
-from adb_debloat_wizard.i18n import t
+from adb_debloat_wizard.i18n import get_translator, set_language, t
 from adb_debloat_wizard.storage import resolve_db_path
 from adb_debloat_wizard.tui.actions import Confirmation
 from adb_debloat_wizard.tui.audit import AuditScreen
@@ -19,8 +21,21 @@ from adb_debloat_wizard.tui.dashboard import RecentAudits, history_preference, r
 from adb_debloat_wizard.tui.devices import DevicePicker
 from adb_debloat_wizard.tui.history_view import Location
 from adb_debloat_wizard.tui.recovery import JournalBrowser, RollbackScreen
+from adb_debloat_wizard.tui.settings import (
+    DEFAULT_THEME,
+    THEMES,
+    SessionSettings,
+    SettingsScreen,
+)
 
 _HEIGHT_BREAKPOINTS = [(0, "compact"), (30, "tall")]
+_TABLE_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("captured_at", "history.col_captured_at"),
+    ("device_id", "history.col_device_id"),
+    ("audit_id", "history.col_audit_id"),
+    ("packages", "history.col_packages"),
+    ("findings", "history.col_findings"),
+)
 
 
 class Dashboard(App[None]):
@@ -46,8 +61,24 @@ class Dashboard(App[None]):
         self.config_path = config
         self.db_override = db
         self.audits = RecentAudits("")
+        initial_provider = live[0].agent_name if live else (audit[1].agent_name if audit else None)
+        initial_history = live[1].enabled if live else None
+        self.session = SessionSettings(
+            language=get_translator().lang,
+            theme=DEFAULT_THEME,
+            provider=initial_provider,
+            history_enabled=initial_history,
+        )
+        self._focus_before_settings: Widget | None = None
+        for theme in THEMES:
+            self.register_theme(theme)
+        self.theme = DEFAULT_THEME
+        self._bind_home_keys()
+
+    def _bind_home_keys(self) -> None:
         self.bind("d", "devices", description=t("tui.devices"))
         self.bind("b", "recovery", description=t("restore.title"))
+        self.bind("s", "settings", description=t("settings.title"))
         self.bind("r", "reload", description=t("tui.refresh"))
         self.bind("q", "quit", description=t("tui.quit"))
 
@@ -56,7 +87,7 @@ class Dashboard(App[None]):
             yield Static(t("cli.description"), id="title")
             yield Static(t("tui.read_only"), id="mode")
         with Vertical(id="overview"):
-            yield Static(t("doctor.check_history_db"), classes="heading")
+            yield Static(t("doctor.check_history_db"), classes="heading", id="db-heading")
             yield Static(str(resolve_db_path(self.db_override).absolute()), markup=False, id="path")
             yield Static(id="preference")
         with Vertical(id="history"):
@@ -71,13 +102,8 @@ class Dashboard(App[None]):
     def prepare_history(self) -> None:
         self.home = self.screen
         table = self.home.query_one(DataTable)
-        table.add_columns(
-            t("history.col_captured_at"),
-            t("history.col_device_id"),
-            t("history.col_audit_id"),
-            t("history.col_packages"),
-            t("history.col_findings"),
-        )
+        for key, label_key in _TABLE_COLUMNS:
+            table.add_column(t(label_key), key=key)
         self.watch(
             table, "cursor_coordinate", lambda: self.show_details(table.cursor_row), init=False
         )
@@ -99,6 +125,45 @@ class Dashboard(App[None]):
     def action_recovery(self) -> None:  # unref: ignore[unused-method]
         if self.screen is self.home:
             self.open_recovery(True)
+
+    def action_settings(self) -> None:  # unref: ignore[unused-method]
+        if self.screen is self.home:
+            self._focus_before_settings = self.focused
+            self.push_screen(
+                SettingsScreen(self.config_path, self.db_override, self.session),
+                self._settings_closed,
+            )
+
+    def _settings_closed(self, updated: SessionSettings | None) -> None:
+        if updated is not None:
+            self.apply_session_settings(updated)
+        if self.screen is self.home:
+            target = self._focus_before_settings
+            self._focus_before_settings = None
+            if target is not None and target.is_mounted and target.display:
+                target.focus()
+
+    def apply_session_settings(self, updated: SessionSettings) -> None:
+        set_language(updated.language, warn_missing=False)
+        self.theme = updated.theme
+        self.session = updated
+        self._bind_home_keys()
+        self.refresh_bindings()
+        self._refresh_home_labels()
+        if self.screen is self.home:
+            self.action_reload()
+
+    def _refresh_home_labels(self) -> None:
+        self.home.query_one("#title", Static).update(t("cli.description"))
+        self.home.query_one("#mode", Static).update(t("tui.read_only"))
+        self.home.query_one("#db-heading", Static).update(t("doctor.check_history_db"))
+        self.home.query_one("#hint", Static).update(t("tui.save_hint"))
+        table = self.home.query_one(DataTable)
+        for key, label_key in _TABLE_COLUMNS:
+            column = table.columns.get(ColumnKey(key))
+            if column is not None:
+                column.label = Text(t(label_key))
+        table.refresh(layout=True)
 
     def open_recovery(self, route: Path | bool) -> None:
         screen = RollbackScreen(route) if isinstance(route, Path) else JournalBrowser()
@@ -139,7 +204,9 @@ class Dashboard(App[None]):
         notice = self.home.query_one("#notice", Static)
         notice.update(t("tui.loading"))
         notice.display = True
-        preference = await asyncio.to_thread(history_preference, self.config_path)
+        preference = await asyncio.to_thread(
+            history_preference, self.config_path, override=self.session.history_enabled
+        )
         audits = await asyncio.to_thread(recent_audits, self.db_override)
         self.home.query_one("#preference", Static).update(preference)
         self.show_audits(audits)

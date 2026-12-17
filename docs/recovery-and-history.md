@@ -36,7 +36,7 @@ Local history lets you inspect past snapshots and compare package/state changes 
 - **Opt-out by default**: Running `audit` without `--history` (and with `history.enabled: false` in `config.yml`) creates **no** database or key files.
 - **Explicit flags**: `--history` and `--no-history` override `config.yml`.
 - **Dry-run & imported dumps**: `audit --dry-run` skips history persistence unless `--history` is explicitly passed. `audit --skip-dump ...` is never auto-saved.
-- **Textual previews** use the same dry-run rule. Only `tui --live --history` saves a snapshot. Selections stay in memory until separately confirmed. With `--allow-writes`, confirmed package changes share a recovery journal. Use **B** on the result screen to inspect it. The same recovery workflow covers `tui --harden`.
+- **Textual previews** use the same dry-run rule. Only `tui --live --history` (or enabling live history in **Settings** (`S`) during a live session) saves a snapshot. Toggling live history in TUI session settings never writes to `config.yml` or initializes SQLite until a live audit saves; the Settings view also displays the resolved database, identity key, and recovery directory paths read-only with secrets hidden. Selections stay in memory until separately confirmed. With `--allow-writes`, confirmed package changes share a recovery journal. Use **B** on the result screen to inspect it. The same recovery workflow covers `tui --harden`.
 - **Non-fatal persistence**: Snapshots are saved once in a short `BEGIN IMMEDIATE` transaction after report validation and export (`audit_result.json` / `audit_result.md`). If optional history persistence fails, exported reports are kept and a warning is shown without blocking the session.
 
 ### Compare saved audits offline

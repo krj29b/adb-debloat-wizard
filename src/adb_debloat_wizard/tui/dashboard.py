@@ -27,7 +27,9 @@ class RecentAudits:
     show_save_hint: bool = False
 
 
-def history_preference(config: Path | None) -> str:
+def history_preference(config: Path | None, *, override: bool | None = None) -> str:
+    if override is not None:
+        return t("tui.enabled") if override else t("tui.disabled")
     try:
         enabled = load_wrapper_config(config).history.enabled
     except (OSError, ValueError, yaml.YAMLError):
