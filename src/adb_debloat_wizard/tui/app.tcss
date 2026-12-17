@@ -1,11 +1,11 @@
 Screen {
-    background: #101923;
-    color: #e0e9f2;
+    background: $background;
+    color: $foreground;
 }
 
 #banner {
     height: 3;
-    background: #193247;
+    background: $panel;
     padding: 1 2;
 }
 
@@ -16,7 +16,7 @@ Screen {
 
 #mode {
     width: auto;
-    color: #78ebcc;
+    color: $accent;
     text-style: bold;
 }
 
@@ -30,11 +30,11 @@ Screen {
 
 .heading {
     text-style: bold;
-    color: #78ebcc;
+    color: $accent;
 }
 
-#path, #details, #hint {
-    color: #b6cadd;
+#path, #details, #hint, #session-note {
+    color: $secondary;
 }
 
 #preference {
@@ -42,7 +42,7 @@ Screen {
 }
 
 #notice {
-    color: #ffce8a;
+    color: $warning;
     margin-top: 1;
 }
 
@@ -53,16 +53,16 @@ Screen {
 #audits {
     height: 1fr;
     margin-top: 1;
-    border: tall #294459;
+    border: tall $primary;
 }
 
 #audits:focus {
-    border: tall #78ebcc;
+    border: tall $accent;
 }
 
 #audits > .datatable--cursor {
-    color: #101923;
-    background: #78ebcc;
+    color: $background;
+    background: $accent;
     text-style: bold;
 }
 
@@ -73,7 +73,7 @@ Screen {
 }
 
 Footer {
-    background: #193247;
+    background: $panel;
 }
 
 Screen.compact #banner {
@@ -90,15 +90,15 @@ Browser {
 }
 
 #summary {
-    background: #193247;
-    color: #e0e9f2;
+    background: $panel;
+    color: $foreground;
     padding: 0 1;
     max-height: 35%;
     overflow-y: auto;
 }
 
 #warning {
-    color: #ffce8a;
+    color: $warning;
     padding: 0 1;
 }
 
@@ -107,29 +107,29 @@ Browser {
 }
 
 #count {
-    color: #78ebcc;
+    color: $accent;
     padding: 0 1;
 }
 
 #records {
     width: 1fr;
     height: 1fr;
-    border: tall #294459;
+    border: tall $primary;
 }
 
 #records:focus {
-    border: tall #78ebcc;
+    border: tall $accent;
 }
 
 #records > .datatable--cursor {
-    color: #101923;
-    background: #78ebcc;
+    color: $background;
+    background: $accent;
     text-style: bold;
 }
 
 #preview {
     width: 36%;
-    background: #162739;
+    background: $surface;
     padding: 1 2;
 }
 
@@ -143,28 +143,44 @@ Screen.narrow #preview {
 
 .keys {
     dock: bottom;
-    background: #193247;
-    color: #78ebcc;
+    background: $panel;
+    color: $accent;
     padding: 0 1;
 }
 
-AuditScreen, RollbackScreen, Confirmation, Hardening {
+AuditScreen, RollbackScreen, Confirmation, Hardening, SettingsScreen {
     padding: 1 2;
 }
 
-#review {
+#review, #settings-body {
     height: 1fr;
-    background: #162739;
-    border: tall #294459;
+    background: $surface;
+    border: tall $primary;
     padding: 0 1;
 }
 
-#review:focus {
-    border: tall #78ebcc;
+#review:focus, #settings-body:focus {
+    border: tall $accent;
+}
+
+.field-label {
+    margin-top: 1;
+    text-style: bold;
+    color: $foreground;
+}
+
+#effective-summary {
+    color: $secondary;
+    padding: 0 1;
+    margin-bottom: 1;
+}
+
+SettingsScreen Select:focus {
+    border: tall $accent;
 }
 
 #progress {
-    color: #ffce8a;
+    color: $warning;
     margin: 1 0;
 }
 
@@ -178,7 +194,7 @@ AuditScreen, RollbackScreen, Confirmation, Hardening {
 }
 
 #controls Button:focus {
-    border: tall #78ebcc;
+    border: tall $accent;
 }
 
 DevicePicker, PackageReview, JournalBrowser {
@@ -187,13 +203,13 @@ DevicePicker, PackageReview, JournalBrowser {
 
 #filters {
     margin-top: 1;
-    color: #b6cadd;
+    color: $secondary;
     padding: 0 1;
 }
 
 #finding {
     padding: 0 1;
-    background: #162739;
+    background: $surface;
     height: 6;
     overflow-y: auto;
 }
@@ -206,12 +222,12 @@ Screen.compact #finding {
     height: 5;
 }
 
-Confirmation, Hardening {
-    padding: 1 2;
+Screen.compact .field-label {
+    margin-top: 0;
 }
 
 #journal {
-    color: #78ebcc;
+    color: $accent;
 }
 
 Hardening SelectionList {

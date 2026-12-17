@@ -79,11 +79,13 @@
     "tests/test_wizard.py",
 ]
 "src/adb_debloat_wizard/i18n.py" = [
+    "tests/test_tui_settings.py",
     "tests/test_planner_and_privacy.py",
     "tests/test_operations_and_cli.py",
     "tests/test_wizard.py",
 ]
 "src/adb_debloat_wizard/locales/" = [
+    "tests/test_tui_settings.py",
     "tests/test_tui_actions.py",
     "tests/test_tui_recovery.py",
     "tests/test_tui_review.py",
@@ -114,7 +116,8 @@
 "tests/test_tui_review.py" = ["tests/test_tui_review.py"]
 "tests/test_tui_recovery.py" = ["tests/test_tui_recovery.py"]
 "tests/test_tui_actions.py" = ["tests/test_tui_actions.py"]
-"src/adb_debloat_wizard/tui/" = ["tests/test_tui_actions.py", "tests/test_tui_recovery.py", "tests/test_tui_review.py", "tests/test_tui_audit.py", "tests/test_tui_app.py", "tests/test_tui_history.py"]
+"src/adb_debloat_wizard/tui/" = ["tests/test_tui_settings.py", "tests/test_tui_actions.py", "tests/test_tui_recovery.py", "tests/test_tui_review.py", "tests/test_tui_audit.py", "tests/test_tui_app.py", "tests/test_tui_history.py"]
+"tests/test_tui_settings.py" = ["tests/test_tui_settings.py"]
 "tests/test_tui_history.py" = ["tests/test_tui_history.py"]
 "tests/test_tui_app.py" = ["tests/test_tui_app.py"]
 "src/adb_debloat_wizard/storage/" = [

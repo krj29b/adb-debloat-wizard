@@ -39,6 +39,15 @@ Open the read-only dashboard in an interactive terminal. It shows the resolved S
 
 The dashboard works offline without ADB or an AI provider. Opening it does not enable history, initialize a database, migrate records or create an installation key. To record a future live audit, use `audit --history`. If you selected a custom database, pass the same `--db` path to both commands.
 
+### Session settings & CLI fallback
+
+Press **S** on the dashboard (or **S** / **Settings** on the audit preview screen) to open session-only settings:
+
+- **Language** (`en`, `de`, `es`, `fr`, `it`, `pl`), **Theme** (`Dark (Slate)`, `Light`, `High Contrast`), **AI Provider**, and **Live Audit History** preference.
+- **Effective configuration & storage**: Displays the resolved config source, active provider summary, DLP mode, history database path, installation key path/status, and recovery directory while keeping API keys, environment values, and key bytes hidden.
+- **Session-only & fresh consent**: Changes apply only to the current terminal session and never modify `config.yml` or initialize SQLite. Switching the AI provider on an open audit preview immediately invalidates pending approval and re-prepares the preview so fresh consent is required.
+- **Boundary & CLI fallback**: Local browsing (`tui`), sending data to an AI provider (`tui --live` / `tui --skip-dump`), and modifying a device (`--allow-writes`, `--harden`, `--recovery`) are distinct stages with separate confirmations. If stdout/stdin is not an interactive terminal or Textual fails to launch, use the equivalent CLI subcommands (`devices`, `history`, `diff`, `audit`, `harden`, `rollback`) directly—CLI commands do not import Textual.
+
 ### Recover from a journal
 
 ```bash

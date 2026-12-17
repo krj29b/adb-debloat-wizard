@@ -54,9 +54,9 @@ Override the AI agent, model, or UI language at runtime:
 uv run wizard.py audit --agent openai --model gpt-4.1-mini --lang pl
 ```
 
-To preview changes in Textual, run `uv run wizard.py tui --live` and choose a device, or use `uv run wizard.py tui --skip-dump ./android_audit` for an existing dump. Check the destination and data summary before choosing **Send for analysis**. **Cancel** has initial focus. Successful runs save JSON and Markdown under `audits/`. Use `--history` to save a live snapshot.
+To preview changes in Textual, run `uv run wizard.py tui --live` and choose a device, or use `uv run wizard.py tui --skip-dump ./android_audit` for an existing dump. Check the destination and data summary before choosing **Send for analysis**. **Cancel** has initial focus. Successful runs save JSON and Markdown under `audits/`. Use `--history` to save a live snapshot. Press **S** on the dashboard or audit screen to adjust session-only settings (language, theme, AI provider, and live history preference) and inspect effective config and storage locations with secrets hidden; changing the provider clears pending approval and requires fresh consent.
 
-Open **Review packages**, press **Space** to select eligible packages and **C** to review all selections by action and profile. Package review defaults to preview mode. To apply changes, start the audit with `--allow-writes`, then press **A** from the grouped selection and review the target before confirming. Imported dumps require matching device and package fingerprints.
+Open **Review packages**, press **Space** to select eligible packages and **C** to review all selections by action and profile. Package review defaults to preview mode. To apply changes, start the audit with `--allow-writes`, then press **A** from the grouped selection and review the target before confirming. Imported dumps require matching device and package fingerprints. Local browsing, sending data to an AI provider, and changing a device are always separate steps; if an interactive terminal is unavailable or Textual cannot launch, all CLI subcommands (`audit`, `harden`, `rollback`, `devices`, `history`, `diff`, `doctor`) remain usable directly.
 
 ### 2. Apply reversible privacy hardening (no root)
 

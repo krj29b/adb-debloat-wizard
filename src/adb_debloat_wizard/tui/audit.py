@@ -1,8 +1,12 @@
 """Review a frozen capture and explicitly approve one analysis from Textual."""
 
 import asyncio
+from dataclasses import replace
+from pathlib import Path
 from uuid import UUID, uuid4
 
+import yaml
+from pydantic import ValidationError
 from textual import events, work
 from textual.app import ComposeResult
 from textual.containers import Horizontal, VerticalScroll
@@ -17,14 +21,17 @@ from adb_debloat_wizard.audit_workflow import (
     Source,
     prepare_audit,
     run_approved_audit,
+    select_provider,
 )
+from adb_debloat_wizard.config import ConfigNotFoundError, load_wrapper_config
 from adb_debloat_wizard.dlp import DlpError
 from adb_debloat_wizard.history import compute_prompt_template_hash
-from adb_debloat_wizard.i18n import t
+from adb_debloat_wizard.i18n import get_translator, set_language, t
 from adb_debloat_wizard.models import DumpMetadata
 from adb_debloat_wizard.presentation import provider_preview
 from adb_debloat_wizard.progress import AuditCancelled, AuditControl, Progress
 from adb_debloat_wizard.tui.packages import PackageReview, source_label
+from adb_debloat_wizard.tui.settings import DEFAULT_THEME, SessionSettings, SettingsScreen
 
 
 def _profile_summary(request: PreparedAudit) -> str:
@@ -83,15 +90,21 @@ class AuditScreen(Screen[None]):
         self.control = AuditControl()
         self.busy = True
         self.quit_requested = False
+        self.settings_button = Button(t("settings.title"), id="settings", disabled=True)
         self.cancel_button = Button(t("audit.cancel"), id="cancel")
         self.send_button = Button(t("audit.send"), id="send", variant="primary", disabled=True)
 
     def compose(self) -> ComposeResult:
-        yield Static(t("live.title") if self.source.serial else t("audit.title"), classes="heading")
+        yield Static(
+            t("live.title") if self.source.serial else t("audit.title"),
+            classes="heading",
+            id="audit-heading",
+        )
         with VerticalScroll(id="review"):
             yield Static(id="disclosure", markup=False)
         yield Static(t("audit.preparing"), id="progress", markup=False)
         with Horizontal(id="controls"):
+            yield self.settings_button
             yield self.cancel_button
             yield self.send_button
             yield self.packages_button
@@ -100,6 +113,7 @@ class AuditScreen(Screen[None]):
     def begin(self, approved: PreparedAudit | None = None) -> None:
         self.busy = True
         self.send_button.disabled = True
+        self.settings_button.disabled = True
         self.cancel_button.focus()
         self.operation = uuid4()
         token = self.operation
@@ -176,12 +190,14 @@ class AuditScreen(Screen[None]):
         )
         self.prepared = request
         self.send_button.disabled = False
+        self.settings_button.disabled = False
         self.cancel_button.focus()
 
     def finish(self, message: str) -> None:
         self.prepared = None
         self.query_one("#progress", Static).update(message)
         self.send_button.display = False
+        self.settings_button.disabled = False
         self.cancel_button.label = t("tui.back")
         self.cancel_button.disabled = False
         self.cancel_button.focus()
@@ -204,8 +220,81 @@ class AuditScreen(Screen[None]):
             self.write_meta = None
             self.query_one("#progress", Static).update(t("changes.review_again"))
 
+    def _open_settings(self) -> None:
+        if self.busy:
+            return
+        config_path: Path | None = getattr(self.app, "config_path", None)
+        db_override: Path | None = getattr(self.app, "db_override", None)
+        session = getattr(
+            self.app,
+            "session",
+            SessionSettings(
+                language=get_translator().lang,
+                theme=getattr(self.app, "theme", DEFAULT_THEME),
+                provider=self.options.agent_name,
+                history_enabled=self.history.enabled if self.source.serial else None,
+            ),
+        )
+        current = replace(session, provider=self.options.agent_name)
+        self.app.push_screen(
+            SettingsScreen(config_path, db_override, current),
+            self._settings_closed,
+        )
+
+    def _refresh_labels(self) -> None:
+        self.query_one("#audit-heading", Static).update(
+            t("live.title") if self.source.serial else t("audit.title")
+        )
+        self.settings_button.label = t("settings.title")
+        self.send_button.label = t("audit.send")
+        self.packages_button.label = t("review.open")
+        self.cancel_button.label = (
+            t("tui.back") if not self.send_button.display else t("audit.cancel")
+        )
+
+    def _settings_closed(self, updated: SessionSettings | None) -> None:
+        if updated is None:
+            self.cancel_button.focus()
+            return
+        apply_fn = getattr(self.app, "apply_session_settings", None)
+        if callable(apply_fn):
+            apply_fn(updated)
+        else:
+            set_language(updated.language, warn_missing=False)
+            self.app.theme = updated.theme
+        self._refresh_labels()
+        if self.source.serial and updated.history_enabled is not None:
+            self.history = replace(self.history, enabled=updated.history_enabled)
+        if updated.provider and updated.provider != self.options.agent_name:
+            self._switch_provider(updated.provider)
+            return
+        if self.prepared is not None:
+            self.query_one("#disclosure", Static).update(review_text(self.prepared, self.history))
+            self.query_one("#progress", Static).update(
+                t("step34.confirm_send", agent=self.prepared.provider.name)
+            )
+        self.cancel_button.focus()
+
+    def _switch_provider(self, new_agent: str) -> None:
+        self.prepared = None
+        self.send_button.disabled = True
+        config_path: Path | None = getattr(self.app, "config_path", None)
+        try:
+            cfg = load_wrapper_config(config_path)
+            name, agent_cfg = select_provider(cfg, new_agent, None)
+        except (ConfigNotFoundError, OSError, ValueError, ValidationError, yaml.YAMLError):
+            self.query_one("#progress", Static).update(t("audit.prepare_failed"))
+            self.cancel_button.focus()
+            return
+        self.options = replace(self.options, agent_name=name, agent=agent_cfg)
+        if self.result is None:
+            self.query_one("#progress", Static).update(t("settings.provider_changed", agent=name))
+            self.begin()
+
     def on_button_pressed(self, event: Button.Pressed) -> None:  # unref: ignore[unused-method]
-        if event.button is self.cancel_button:
+        if event.button is self.settings_button:
+            self._open_settings()
+        elif event.button is self.cancel_button:
             self.back()
         elif event.button is self.packages_button and self.result is not None:
             self.app.push_screen(
@@ -222,6 +311,9 @@ class AuditScreen(Screen[None]):
         if event.key == "escape":
             event.stop()
             self.back()
+        elif event.key == "s" and not self.busy:
+            event.stop()
+            self._open_settings()
 
     def on_unmount(self) -> None:  # unref: ignore[unused-method]
         self.control.cancelled.set()
