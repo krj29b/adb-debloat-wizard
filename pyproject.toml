@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "adb-debloat-wizard"
-version = "0.1.0"
+version = "0.2.0"
 description = "Interactive Android ADB privacy/bloatware audit and safe debloat wizard with pluggable AI CLI agents, Pydantic anti-hallucination validation, and one-command rollback."
 readme = "README.md"
 license = "MIT"

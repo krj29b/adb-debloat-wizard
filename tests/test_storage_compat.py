@@ -52,7 +52,8 @@ from adb_debloat_wizard.storage import (
 REPO_ROOT = Path(__file__).resolve().parents[1]
 FIXTURES_DIR = Path(__file__).resolve().parent / "fixtures"
 
-BASELINE_APP_VERSION = "0.1.0"
+BASELINE_APP_VERSION = "0.2.0"
+V1_FIXTURE_APP_VERSION = "0.1.0"
 BASELINE_SQLITE_SCHEMA_VERSION = 2
 BASELINE_RECOVERY_SCHEMA_VERSION = 2
 
@@ -213,7 +214,7 @@ def test_v1_fixture_compatibility_upgrade_and_failed_migration_recovery(tmp_path
         assert len(list_devices(conn)) == 1
         assert len(list_audits(conn)) == 2
         snap = get_audit_snapshot(conn, "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa2")
-        assert snap.snapshot.wizard_version == BASELINE_APP_VERSION
+        assert snap.snapshot.wizard_version == V1_FIXTURE_APP_VERSION
         tables = {
             r[0]
             for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
