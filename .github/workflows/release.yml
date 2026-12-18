@@ -576,7 +576,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          flags=(--verify-tag --title "${{ needs.validate.outputs.tag }}" --notes-file release-meta/release-notes.md)
+          flags=(--repo "${GITHUB_REPOSITORY}" --verify-tag --title "${{ needs.validate.outputs.tag }}" --notes-file release-meta/release-notes.md)
           if [[ "${{ needs.validate.outputs.is_prerelease }}" == "true" ]]; then
             flags+=(--prerelease)
           fi
