@@ -39,6 +39,14 @@ Open the read-only dashboard in an interactive terminal. It shows the resolved S
 
 The dashboard works offline without ADB or an AI provider. Opening it does not enable history, initialize a database, migrate records or create an installation key. To record a future live audit, use `audit --history`. If you selected a custom database, pass the same `--db` path to both commands.
 
+### DLP status and recovery
+
+The dashboard, live device picker and audit preview show the active DLP setting, including command-line overrides. **DLP ON** means an audit requires protection. Proxy mode also shows the loopback URL and expected proxy mode. The dashboard checks local paths without launching Agent DLP or contacting the proxy. Use **R** to refresh. The audit preview performs the full check before enabling **Send for analysis**.
+
+Press **S** on the dashboard or audit screen and choose **DLP mode**. For `sanitize-required`, enter the Agent DLP command or absolute executable path and an optional TOML policy. For `proxy-required`, also set the loopback URL, absolute CA bundle path, expected mode (`dlp-only` or `combined`) and local sanitization preference. Choose a [supported API provider](configuration.md) for proxy mode.
+
+If a DLP check fails, correct the settings or start the proxy, then choose **Apply** to retry the preview. Changing DLP invalidates the previous preview and requires fresh approval. Selecting **DLP OFF** explicitly disables filtering for this session. **Cancel** keeps the previous settings.
+
 ### Session settings & CLI fallback
 
 Press **S** on the dashboard (or **S** / **Settings** on the audit preview screen) to open session-only settings:

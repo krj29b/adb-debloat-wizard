@@ -6,7 +6,7 @@ import asyncio
 from pathlib import Path
 
 import pytest
-from textual.widgets import Button, Select, Static
+from textual.widgets import Button, Input, Select, Static
 
 from adb_debloat_wizard import i18n
 from adb_debloat_wizard.audit_workflow import AuditOptions, select_provider
@@ -14,6 +14,7 @@ from adb_debloat_wizard.config import load_bundled_config_text, load_wrapper_con
 from adb_debloat_wizard.models import DlpConfig
 from adb_debloat_wizard.tui.app import Dashboard
 from adb_debloat_wizard.tui.audit import AuditScreen
+from adb_debloat_wizard.tui.dlp_settings import dashboard_dlp_status, dlp_failure
 from adb_debloat_wizard.tui.settings import (
     DEFAULT_THEME,
     SUPPORTED_LANGUAGES,
@@ -243,3 +244,114 @@ def test_settings_with_missing_config_disables_provider_gracefully(
             await pilot.press("q")
 
     asyncio.run(exercise())
+
+
+def test_dlp_missing_executable_retry_and_consent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(i18n, "TR", i18n.Translator("en"))
+    dump = tmp_path / "dump"
+    _write_synthetic_dump(dump)
+    config = tmp_path / "config.yml"
+    config.write_text(load_bundled_config_text(), encoding="utf-8")
+    cfg = load_wrapper_config(config)
+    missing = str(tmp_path / "missing-agent-dlp")
+    required = DlpConfig(mode="sanitize-required", executable=missing, timeout_seconds=27)
+    options = AuditOptions(*select_provider(cfg, "codex", None), dlp=required)
+    calls: list[str] = []
+    monkeypatch.setattr(
+        "adb_debloat_wizard.tui.audit.run_approved_audit", lambda *a, **kw: calls.append("sent")
+    )
+
+    async def exercise() -> None:
+        app = Dashboard(config, None, audit=(dump, options))
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.pause()
+            await app.workers.wait_for_complete()
+            audit = app.screen
+            assert isinstance(audit, AuditScreen)
+            assert audit.prepared is None and not audit.send_button.display
+            assert audit.query_one("#progress", Static).content == i18n.t("dlp.missing_executable")
+            await pilot.press("s")
+            assert app.screen.query_one("#setting-dlp-mode", Select).value == required.mode
+            assert app.screen.query_one("#setting-dlp-executable", Input).value == missing
+            assert app.focused is app.screen.query_one("#setting-dlp-mode", Select)
+            await pilot.press("enter", "up", "enter")
+            assert app.screen.query_one("#setting-dlp-mode", Select).value == "off"
+            await pilot.click("#apply")
+            await pilot.pause()
+            await app.workers.wait_for_complete()
+            assert audit.send_button.display and not audit.send_button.disabled
+            assert audit.cancel_button.has_focus
+            assert audit.prepared is not None
+            assert audit.prepared.options.dlp == required.model_copy(update={"mode": "off"})
+            assert audit.query_one("#dlp-status", Static).content == i18n.t("dlp.off")
+
+            await pilot.press("s")
+            app.screen.query_one("#setting-dlp-mode", Select).value = required.mode
+            await pilot.click("#apply")
+            await pilot.pause()
+            await app.workers.wait_for_complete()
+            assert audit.prepared is None and audit.send_button.disabled
+            assert audit.options.dlp == required
+            await pilot.press("escape")
+            await app.workers.wait_for_complete()
+            assert required.mode in str(app.home.query_one("#dlp-status", Static).content)
+            assert calls == []
+
+    asyncio.run(exercise())
+
+
+def test_dashboard_proxy_settings_are_local_and_redacted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(i18n, "TR", i18n.Translator("en"))
+    config = tmp_path / "config.yml"
+    config.write_text(load_bundled_config_text(), encoding="utf-8")
+    before = config.read_bytes()
+    dlp = DlpConfig(mode="proxy-required", proxy_url="http://user:canary@localhost:8080")
+
+    async def exercise() -> None:
+        app = Dashboard(config, None, dlp=dlp)
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.pause()
+            await app.workers.wait_for_complete()
+            status = app.home.query_one("#dlp-status", Static)
+            assert "canary" not in str(status.content)
+            await pilot.press("s")
+            screen = app.screen
+            assert "canary" not in str(screen.query_one("#effective-summary", Static).content)
+            url = screen.query_one("#setting-dlp-proxy-url", Input)
+            assert url.value == ""
+            url.value = "http://example.org:8080"
+            await pilot.click("#apply")
+            assert app.screen is screen
+            url.value = "http://127.0.0.1:8081"
+            screen.query_one("#setting-dlp-expected", Select).value = "combined"
+            screen.query_one("#setting-dlp-ca", Input).value = str(tmp_path / "ca.pem")
+            await pilot.pause(0.35)
+            await pilot.click("#apply")
+            await pilot.pause()
+            await app.workers.wait_for_complete()
+            assert app.screen is app.home
+            assert "http://127.0.0.1:8081" in str(status.content)
+            assert "combined" in str(status.content)
+            assert app.session.dlp and app.session.dlp.ca_bundle == str(tmp_path / "ca.pem")
+            await pilot.press("s")
+            app.screen.query_one("#setting-dlp-mode", Select).value = "off"
+            await pilot.press("escape")
+            assert app.session.dlp.mode == "proxy-required"
+            assert config.read_bytes() == before
+
+    asyncio.run(exercise())
+
+
+def test_dlp_status_does_not_execute_or_echo_diagnostics(tmp_path: Path) -> None:
+    cfg = DlpConfig(mode="sanitize-required", executable=str(Path(__file__).absolute()))
+    assert i18n.t("dlp.pending") in dashboard_dlp_status(cfg)
+    cfg.policy_file = str(tmp_path / "absent")
+    assert i18n.t("dlp.missing_policy") in dashboard_dlp_status(cfg)
+    assert dlp_failure("proxy_mode_mismatch") == i18n.t("dlp.mismatch")
+    assert dlp_failure("proxy_unverified") == i18n.t("dlp.unverified")
+    assert dlp_failure("unsupported_provider") == i18n.t("dlp.unsupported")
+    assert dlp_failure("canary-secret") == i18n.t("audit.dlp_failed")

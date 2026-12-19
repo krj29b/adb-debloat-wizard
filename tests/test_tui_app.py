@@ -14,6 +14,7 @@ from textual.widgets import DataTable, Static
 from adb_debloat_wizard import cli, i18n
 from adb_debloat_wizard.config import load_bundled_config_text
 from adb_debloat_wizard.history import AuditSnapshot
+from adb_debloat_wizard.models import DlpConfig
 from adb_debloat_wizard.storage import (
     CURRENT_SCHEMA_VERSION,
     DatabaseLockedError,
@@ -39,6 +40,27 @@ def test_cli_dispatch_and_language(tmp_path: Path, monkeypatch: pytest.MonkeyPat
     monkeypatch.setattr(i18n, "TR", i18n.get_translator())
     cli.main()
     assert calls == [(config, db, "Wyjdź")]
+
+
+def test_offline_dashboard_honors_dlp_flags(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = tmp_path / "custom.yml"
+    config.write_text(
+        load_bundled_config_text() + "\ndlp: {mode: sanitize-required, timeout_seconds: 45}\n",
+        encoding="utf-8",
+    )
+    args = ["wizard.py", "tui", "--config", str(config), "--dlp-mode", "proxy-required"]
+    monkeypatch.setattr(sys, "argv", [*args, "--dlp-proxy-url", "http://localhost:9000"])
+    calls: list[DlpConfig] = []
+    monkeypatch.setattr(
+        "adb_debloat_wizard.tui.run_dashboard", lambda path, db, *, dlp: calls.append(dlp)
+    )
+    monkeypatch.setattr(i18n, "TR", i18n.get_translator())
+    cli.main()
+    assert calls == [
+        DlpConfig(mode="proxy-required", proxy_url="http://localhost:9000", timeout_seconds=45)
+    ]
 
 
 def test_redirected_output_and_help_avoid_textual() -> None:

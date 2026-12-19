@@ -160,6 +160,16 @@ Read this file before designing or modifying recovery/rollback logic, ADB state 
 
 ---
 
+## Windows development tools
+
+### 24. MSYS Git expands braces in revision arguments from Windows processes
+- **Attempt / Trap**: Resolve `main^{commit}` with MSYS Git 2.56.1 from native Windows Python.
+- **Why it failed**: MSYS argument expansion passed `main^commit` to Git. The base-ref test failed even though the branch existed.
+- **Use instead**: Use Git for Windows or set `MSYS=noglob` for the testing process. Both preserved the literal revision in PowerShell.
+- **Ref**: `scripts/select_tests.py:changed_paths`, `tests/test_repo_tools.py::RepositoryToolTests::test_changed_paths_detects_staged_unstaged_untracked_renames_and_base`.
+
+---
+
 ## Entry Template
 
 When adding a newly discovered, verified dead end, keep it concise and factual (do not log typos, transient environment glitches, or trivial one-off bugs):

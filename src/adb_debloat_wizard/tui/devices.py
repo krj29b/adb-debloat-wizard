@@ -16,6 +16,7 @@ from adb_debloat_wizard.i18n import t
 from adb_debloat_wizard.progress import AuditCancelled, AuditControl, Progress
 from adb_debloat_wizard.tui.actions import Hardening
 from adb_debloat_wizard.tui.audit import AuditScreen
+from adb_debloat_wizard.tui.dlp_settings import dlp_status
 
 
 def _discover() -> tuple[str | None, list[tuple[str, str]]]:
@@ -46,6 +47,8 @@ class DevicePicker(Screen[None]):
     def compose(self) -> ComposeResult:
         yield Static(t("live.choose") if self.options else t("cli.harden_help"), classes="heading")
         yield Static(t("review.dry") if self.options else t("changes.mode"), classes="heading")
+        if self.options:
+            yield Static(dlp_status(self.options.dlp), markup=False, id="dlp-status")
         yield self.status
         yield self.table
         yield Static(
@@ -94,9 +97,8 @@ class DevicePicker(Screen[None]):
                 source = await asyncio.to_thread(_capture, self.binary, serial, control)
                 control.checkpoint()
                 if self.active(token) and source.serial == serial:
-                    await self.app.push_screen(
-                        AuditScreen(source, self.options, self.history), self.returned
-                    )
+                    audit = AuditScreen(source, self.options, self.history)
+                    await self.app.push_screen(audit, lambda _: self.audit_returned(audit))
         except (AuditCancelled, RuntimeError, OSError, ValueError):
             if self.active(token):
                 self.status.update(
@@ -113,6 +115,12 @@ class DevicePicker(Screen[None]):
             self.app.exit()
         elif self.is_current:
             self.table.focus()
+
+    def audit_returned(self, audit: AuditScreen) -> None:
+        self.options = audit.options
+        self.history = audit.history
+        self.query_one("#dlp-status", Static).update(dlp_status(self.options.dlp))
+        self.start()
 
     def returned(self, _: None) -> None:
         self.start()

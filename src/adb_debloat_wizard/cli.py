@@ -188,7 +188,11 @@ def _launch_dashboard(args: argparse.Namespace) -> None:
         run_dashboard(args.config, args.db, recovery=args.recovery)
         return
     if not args.live and args.skip_dump is None:
-        run_dashboard(args.config, args.db)
+        if overrides := _audit.dlp_overrides(args):
+            dlp = _audit.load_audit_config(args.config).dlp.model_copy(update=overrides)
+            run_dashboard(args.config, args.db, dlp=dlp)
+        else:
+            run_dashboard(args.config, args.db)
         return
     cfg = _audit.load_audit_config(args.config)
     options = replace(_audit.audit_options(cfg, args), allow_writes=args.allow_writes)

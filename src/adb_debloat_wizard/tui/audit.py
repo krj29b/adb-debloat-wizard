@@ -30,6 +30,7 @@ from adb_debloat_wizard.i18n import get_translator, set_language, t
 from adb_debloat_wizard.models import DumpMetadata
 from adb_debloat_wizard.presentation import provider_preview
 from adb_debloat_wizard.progress import AuditCancelled, AuditControl, Progress
+from adb_debloat_wizard.tui.dlp_settings import dlp_failure, dlp_status
 from adb_debloat_wizard.tui.packages import PackageReview, source_label
 from adb_debloat_wizard.tui.settings import DEFAULT_THEME, SessionSettings, SettingsScreen
 
@@ -90,6 +91,7 @@ class AuditScreen(Screen[None]):
         self.control = AuditControl()
         self.busy = True
         self.quit_requested = False
+        self.dlp_failed = False
         self.settings_button = Button(t("settings.title"), id="settings", disabled=True)
         self.cancel_button = Button(t("audit.cancel"), id="cancel")
         self.send_button = Button(t("audit.send"), id="send", variant="primary", disabled=True)
@@ -100,6 +102,7 @@ class AuditScreen(Screen[None]):
             classes="heading",
             id="audit-heading",
         )
+        yield Static(dlp_status(self.options.dlp), markup=False, id="dlp-status")
         with VerticalScroll(id="review"):
             yield Static(id="disclosure", markup=False)
         yield Static(t("audit.preparing"), id="progress", markup=False)
@@ -112,6 +115,13 @@ class AuditScreen(Screen[None]):
 
     def begin(self, approved: PreparedAudit | None = None) -> None:
         self.busy = True
+        self.dlp_failed = False
+        if approved is None:
+            self.prepared = None
+            self.query_one("#disclosure", Static).update("")
+            self.query_one("#progress", Static).update(t("audit.preparing"))
+            self.send_button.display = True
+            self.cancel_button.label = t("audit.cancel")
         self.send_button.disabled = True
         self.settings_button.disabled = True
         self.cancel_button.focus()
@@ -179,7 +189,9 @@ class AuditScreen(Screen[None]):
         if self.control.cancelled.is_set() or isinstance(exc, AuditCancelled):
             self.finish(t("audit.stopped"))
         elif isinstance(exc, DlpError):
-            self.finish(t("audit.dlp_failed"))
+            self.dlp_failed = True
+            self.query_one("#disclosure", Static).update(t("dlp.retry"))
+            self.finish(dlp_failure(exc.reason))
         else:
             self.finish(t("audit.prepare_failed") if preparing else t("audit.failed"))
 
@@ -235,13 +247,14 @@ class AuditScreen(Screen[None]):
                 history_enabled=self.history.enabled if self.source.serial else None,
             ),
         )
-        current = replace(session, provider=self.options.agent_name)
+        current = replace(session, provider=self.options.agent_name, dlp=self.options.dlp)
         self.app.push_screen(
             SettingsScreen(config_path, db_override, current),
             self._settings_closed,
         )
 
     def _refresh_labels(self) -> None:
+        self.query_one("#dlp-status", Static).update(dlp_status(self.options.dlp))
         self.query_one("#audit-heading", Static).update(
             t("live.title") if self.source.serial else t("audit.title")
         )
@@ -256,6 +269,13 @@ class AuditScreen(Screen[None]):
         if updated is None:
             self.cancel_button.focus()
             return
+        previous = self.options
+        try:
+            self.options = self._updated_options(updated)
+        except (ConfigNotFoundError, OSError, ValueError, ValidationError, yaml.YAMLError):
+            self.query_one("#disclosure", Static).update("")
+            self.finish(t("audit.prepare_failed"))
+            return
         apply_fn = getattr(self.app, "apply_session_settings", None)
         if callable(apply_fn):
             apply_fn(updated)
@@ -265,8 +285,8 @@ class AuditScreen(Screen[None]):
         self._refresh_labels()
         if self.source.serial and updated.history_enabled is not None:
             self.history = replace(self.history, enabled=updated.history_enabled)
-        if updated.provider and updated.provider != self.options.agent_name:
-            self._switch_provider(updated.provider)
+        if self.result is None and (self.options != previous or self.dlp_failed):
+            self.begin()
             return
         if self.prepared is not None:
             self.query_one("#disclosure", Static).update(review_text(self.prepared, self.history))
@@ -275,21 +295,14 @@ class AuditScreen(Screen[None]):
             )
         self.cancel_button.focus()
 
-    def _switch_provider(self, new_agent: str) -> None:
-        self.prepared = None
-        self.send_button.disabled = True
+    def _updated_options(self, updated: SessionSettings) -> AuditOptions:
+        options = replace(self.options, dlp=updated.dlp or self.options.dlp)
+        if not updated.provider or updated.provider == options.agent_name:
+            return options
         config_path: Path | None = getattr(self.app, "config_path", None)
-        try:
-            cfg = load_wrapper_config(config_path)
-            name, agent_cfg = select_provider(cfg, new_agent, None)
-        except (ConfigNotFoundError, OSError, ValueError, ValidationError, yaml.YAMLError):
-            self.query_one("#progress", Static).update(t("audit.prepare_failed"))
-            self.cancel_button.focus()
-            return
-        self.options = replace(self.options, agent_name=name, agent=agent_cfg)
-        if self.result is None:
-            self.query_one("#progress", Static).update(t("settings.provider_changed", agent=name))
-            self.begin()
+        cfg = load_wrapper_config(config_path)
+        name, agent_cfg = select_provider(cfg, updated.provider, None)
+        return replace(options, agent_name=name, agent=agent_cfg)
 
     def on_button_pressed(self, event: Button.Pressed) -> None:  # unref: ignore[unused-method]
         if event.button is self.settings_button:

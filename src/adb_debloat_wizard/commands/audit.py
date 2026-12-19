@@ -41,7 +41,6 @@ from adb_debloat_wizard.llm_api import ProviderConfigError
 from adb_debloat_wizard.models import (
     ApiAgentConfig,
     CliAgentConfig,
-    DlpConfig,
     PackageFinding,
     RollbackEntry,
     SafePackageFinding,
@@ -134,7 +133,7 @@ def audit_options(cfg: WrapperConfig, args: argparse.Namespace) -> AuditOptions:
     return AuditOptions(
         name,
         provider,
-        _resolve_dlp_config(cfg, args),
+        cfg.dlp.model_copy(update=dlp_overrides(args)),
         args.prompt,
         args.retries,
         tuple(args.exclude_category or ()),
@@ -236,7 +235,7 @@ def _execute_audit_actions(
     )
 
 
-def _resolve_dlp_config(cfg: WrapperConfig, args: argparse.Namespace) -> DlpConfig:
+def dlp_overrides(args: argparse.Namespace) -> dict[str, object]:
     updates: dict[str, object] = {}
     if getattr(args, "dlp_mode", None) is not None:
         updates["mode"] = args.dlp_mode
@@ -250,7 +249,7 @@ def _resolve_dlp_config(cfg: WrapperConfig, args: argparse.Namespace) -> DlpConf
         updates["ca_bundle"] = str(args.dlp_ca_bundle)
     if getattr(args, "dlp_proxy_no_local_sanitize", False):
         updates["proxy_local_sanitize"] = False
-    return cfg.dlp.model_copy(update=updates) if updates else cfg.dlp
+    return updates
 
 
 def run_audit_command(args: argparse.Namespace, deps: AuditDeps) -> None:
