@@ -10,6 +10,7 @@ from adb_debloat_wizard.config import load_wrapper_config
 from adb_debloat_wizard.diff import DiffDeviceMismatchError
 from adb_debloat_wizard.history import AuditSummary
 from adb_debloat_wizard.i18n import t
+from adb_debloat_wizard.models import DlpConfig
 from adb_debloat_wizard.storage import (
     DatabaseLockedError,
     RecordNotFoundError,
@@ -27,14 +28,15 @@ class RecentAudits:
     show_save_hint: bool = False
 
 
-def history_preference(config: Path | None, *, override: bool | None = None) -> str:
-    if override is not None:
-        return t("tui.enabled") if override else t("tui.disabled")
+def dashboard_preferences(
+    config: Path | None, history: bool | None, dlp: DlpConfig | None
+) -> tuple[str, DlpConfig | None]:
     try:
-        enabled = load_wrapper_config(config).history.enabled
+        cfg = load_wrapper_config(config)
     except (OSError, ValueError, yaml.YAMLError):
-        return t("tui.config_error")
-    return t("tui.enabled") if enabled else t("tui.disabled")
+        return t("tui.config_error"), dlp
+    enabled = cfg.history.enabled if history is None else history
+    return (t("tui.enabled") if enabled else t("tui.disabled")), dlp or cfg.dlp
 
 
 READ_ERRORS = (StorageError, sqlite3.Error, OSError, ValueError)

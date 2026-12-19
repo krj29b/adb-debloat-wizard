@@ -13,12 +13,14 @@ from textual.widgets.data_table import ColumnKey
 
 from adb_debloat_wizard.audit_workflow import AuditOptions, HistoryPolicy, Source
 from adb_debloat_wizard.i18n import get_translator, set_language, t
+from adb_debloat_wizard.models import DlpConfig
 from adb_debloat_wizard.storage import resolve_db_path
 from adb_debloat_wizard.tui.actions import Confirmation
 from adb_debloat_wizard.tui.audit import AuditScreen
 from adb_debloat_wizard.tui.browser import Browser
-from adb_debloat_wizard.tui.dashboard import RecentAudits, history_preference, recent_audits
+from adb_debloat_wizard.tui.dashboard import RecentAudits, dashboard_preferences, recent_audits
 from adb_debloat_wizard.tui.devices import DevicePicker
+from adb_debloat_wizard.tui.dlp_settings import dashboard_dlp_status
 from adb_debloat_wizard.tui.history_view import Location
 from adb_debloat_wizard.tui.recovery import JournalBrowser, RollbackScreen
 from adb_debloat_wizard.tui.settings import (
@@ -52,6 +54,7 @@ class Dashboard(App[None]):
         recovery: Path | bool = False,
         harden: bool = False,
         live: tuple[AuditOptions, HistoryPolicy] | None = None,
+        dlp: DlpConfig | None = None,
     ) -> None:
         super().__init__()
         self.pending_audit = audit
@@ -61,12 +64,13 @@ class Dashboard(App[None]):
         self.config_path = config
         self.db_override = db
         self.audits = RecentAudits("")
-        initial_provider = live[0].agent_name if live else (audit[1].agent_name if audit else None)
+        options = live[0] if live else (audit[1] if audit else None)
         initial_history = live[1].enabled if live else None
         self.session = SessionSettings(
             language=get_translator().lang,
             theme=DEFAULT_THEME,
-            provider=initial_provider,
+            provider=options.agent_name if options else None,
+            dlp=options.dlp if options else dlp,
             history_enabled=initial_history,
         )
         self._focus_before_settings: Widget | None = None
@@ -90,6 +94,7 @@ class Dashboard(App[None]):
             yield Static(t("doctor.check_history_db"), classes="heading", id="db-heading")
             yield Static(str(resolve_db_path(self.db_override).absolute()), markup=False, id="path")
             yield Static(id="preference")
+            yield Static(id="dlp-status", markup=False)
         with Vertical(id="history"):
             yield Static(t("tui.recent"), classes="heading", id="recent")
             yield Static(id="notice", markup=False)
@@ -204,9 +209,11 @@ class Dashboard(App[None]):
         notice = self.home.query_one("#notice", Static)
         notice.update(t("tui.loading"))
         notice.display = True
-        preference = await asyncio.to_thread(
-            history_preference, self.config_path, override=self.session.history_enabled
+        preference, dlp = await asyncio.to_thread(
+            dashboard_preferences, self.config_path, self.session.history_enabled, self.session.dlp
         )
+        status = await asyncio.to_thread(dashboard_dlp_status, dlp)
+        self.home.query_one("#dlp-status", Static).update(status)
         audits = await asyncio.to_thread(recent_audits, self.db_override)
         self.home.query_one("#preference", Static).update(preference)
         self.show_audits(audits)

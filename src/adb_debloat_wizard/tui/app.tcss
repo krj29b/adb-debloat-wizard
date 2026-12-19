@@ -28,6 +28,25 @@ Screen {
     height: auto;
 }
 
+#dlp-status {
+    color: $accent;
+    text-style: bold;
+    height: auto;
+}
+
+#appearance, #appearance Vertical, #dlp-fields, #dlp-local, #dlp-proxy {
+    height: auto;
+}
+
+#appearance Vertical {
+    width: 1fr;
+    margin-right: 1;
+}
+
+#setting-dlp-sanitize {
+    margin-top: 1;
+}
+
 .heading {
     text-style: bold;
     color: $accent;

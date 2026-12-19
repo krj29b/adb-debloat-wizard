@@ -10,16 +10,17 @@ import yaml
 from pydantic import ValidationError
 from textual import events
 from textual.app import ComposeResult
-from textual.containers import Horizontal, VerticalScroll
+from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import Screen
 from textual.theme import Theme
 from textual.widgets import Button, Select, Static
 
 from adb_debloat_wizard.config import ConfigNotFoundError, load_config_text, load_wrapper_config
 from adb_debloat_wizard.i18n import t
-from adb_debloat_wizard.models import ApiAgentConfig, CliAgentConfig, WrapperConfig
+from adb_debloat_wizard.models import ApiAgentConfig, CliAgentConfig, DlpConfig, WrapperConfig
 from adb_debloat_wizard.recovery import DEFAULT_RECOVERY_DIR
 from adb_debloat_wizard.storage import resolve_db_path, resolve_key_path
+from adb_debloat_wizard.tui.dlp_settings import DlpFields, dlp_status
 
 SUPPORTED_LANGUAGES: tuple[tuple[str, str], ...] = (
     ("en", "English (en)"),
@@ -84,6 +85,7 @@ class SessionSettings:
     theme: str = DEFAULT_THEME
     provider: str | None = None
     history_enabled: bool | None = None
+    dlp: DlpConfig | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -93,11 +95,11 @@ class EffectiveEnvironment:
     available_providers: tuple[str, ...]
     active_provider: str | None
     provider_summary: str
-    dlp_mode: str
+    dlp: DlpConfig | None
     history_enabled: bool
     db_path: Path
     key_path: Path
-    key_present: bool
+    key_present: bool | None
     recovery_dir: Path
 
 
@@ -125,7 +127,10 @@ def inspect_environment(
     db_path = resolve_db_path(db_override).absolute()
     key_path = resolve_key_path().absolute()
     recovery_dir = DEFAULT_RECOVERY_DIR.resolve()
-    key_present = key_path.is_file()
+    try:
+        key_present = key_path.is_file()
+    except OSError:
+        key_present = None
 
     try:
         _, source = load_config_text(config_path)
@@ -138,7 +143,7 @@ def inspect_environment(
             available_providers=(),
             active_provider=session.provider,
             provider_summary=t("settings.config_unavailable"),
-            dlp_mode=t("tui.unavailable"),
+            dlp=session.dlp,
             history_enabled=bool(session.history_enabled),
             db_path=db_path,
             key_path=key_path,
@@ -155,7 +160,7 @@ def inspect_environment(
         available_providers=providers,
         active_provider=active,
         provider_summary=_describe_provider_redacted(cfg, active),
-        dlp_mode=cfg.dlp.mode,
+        dlp=session.dlp or cfg.dlp,
         history_enabled=history,
         db_path=db_path,
         key_path=key_path,
@@ -166,12 +171,14 @@ def inspect_environment(
 
 def format_environment_summary(env: EffectiveEnvironment) -> str:
     key_status = t("db.key_present") if env.key_present else t("db.key_missing")
+    if env.key_present is None:
+        key_status = t("tui.key_warning")
     history_status = t("tui.enabled") if env.history_enabled else t("tui.disabled")
     return "\n".join(
         (
             f"{t('settings.config_source')}  {env.config_source}",
             f"{t('settings.provider_detail')}  {env.provider_summary}",
-            f"{t('settings.dlp_mode')}  {env.dlp_mode}",
+            dlp_status(env.dlp),
             f"{t('settings.history')}  {history_status}",
             f"{t('settings.history_db')}  {env.db_path}",
             f"{t('settings.identity_key')}  {env.key_path} ({key_status})",
@@ -235,6 +242,7 @@ class SettingsScreen(Screen[SessionSettings | None]):
             allow_blank=False,
             id="setting-history",
         )
+        self.dlp_fields = DlpFields(self.env.dlp)
         self.cancel_button = Button(t("audit.cancel"), id="cancel")
         self.apply_button = Button(t("settings.apply"), id="apply", variant="primary")
 
@@ -242,12 +250,16 @@ class SettingsScreen(Screen[SessionSettings | None]):
         yield Static(t("settings.title"), classes="heading")
         yield Static(t("settings.session_note"), id="session-note", markup=False)
         with VerticalScroll(id="settings-body"):
-            yield Static(t("settings.language"), classes="field-label")
-            yield self.language_select
-            yield Static(t("settings.theme"), classes="field-label")
-            yield self.theme_select
+            with Horizontal(id="appearance"):
+                with Vertical():
+                    yield Static(t("settings.language"), classes="field-label")
+                    yield self.language_select
+                with Vertical():
+                    yield Static(t("settings.theme"), classes="field-label")
+                    yield self.theme_select
             yield Static(t("settings.provider"), classes="field-label")
             yield self.provider_select
+            yield self.dlp_fields
             yield Static(t("settings.history"), classes="field-label")
             yield self.history_select
             yield Static(t("settings.effective_heading"), classes="heading")
@@ -265,7 +277,10 @@ class SettingsScreen(Screen[SessionSettings | None]):
         )
 
     def on_mount(self) -> None:  # unref: ignore[unused-method]
-        self.language_select.focus()
+        if self.env.dlp and self.env.dlp.mode != "off":
+            self.dlp_fields.mode.focus()
+        else:
+            self.language_select.focus()
 
     def _collect_settings(self) -> SessionSettings:
         lang = str(self.language_select.value)
@@ -282,13 +297,21 @@ class SettingsScreen(Screen[SessionSettings | None]):
             theme=theme,
             provider=provider,
             history_enabled=history_enabled,
+            dlp=self.dlp_fields.collect(),
         )
 
     def on_button_pressed(self, event: Button.Pressed) -> None:  # unref: ignore[unused-method]
         if event.button is self.cancel_button:
             self.dismiss(None)
         elif event.button is self.apply_button:
-            self.dismiss(self._collect_settings())
+            try:
+                updated = self._collect_settings()
+            except ValidationError:
+                self.notify(t("audit.dlp_failed"), severity="error")
+            except ValueError as exc:
+                self.notify(str(exc), severity="error")
+            else:
+                self.dismiss(updated)
 
     def on_key(self, event: events.Key) -> None:  # unref: ignore[unused-method]
         if event.key == "escape":
